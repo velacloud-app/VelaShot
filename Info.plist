@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
+    <key>CFBundleExecutable</key>
+    <string>VelaShot</string>
+    <key>CFBundleIdentifier</key>
+    <string>app.velacloud.velashot</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>VelaShot</string>
+    <key>CFBundleDisplayName</key>
+    <string>VelaShot</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.8</string>
+    <key>CFBundleVersion</key>
+    <string>10</string>
+    <key>CFBundleIconFile</key>
+    <string>VelaShot.icns</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>VelaShot 仅在你主动触发截图、滚动长截图、离线 OCR 或刷新悬浮贴图时使用屏幕录制权限捕获本地画面，所有图像均在本地内存处理，不上传云端。</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>app.velacloud.velashot</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>velashot</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

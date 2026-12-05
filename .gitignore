@@ -27,8 +27,18 @@ xcuserdata/
 *.dSYM.zip
 *.dSYM
 *.dmg
+*.sha256
+*.zip
+*.pkg
 dist/
 build/
+
+# Secrets & Signing Material
+.env
+.env.*
+*.p12
+*.cer
+*.provisionprofile
 
 # IDE & Editors
 .idea/

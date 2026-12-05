@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: velashot-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS 15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print toolchain info
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Verify version parity (version.json, Info.plist, AppCoordinator)
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json, plistlib, re, sys
+
+          with open("version.json", "r", encoding="utf-8") as f:
+              vj = json.load(f)
+          expected_ver = str(vj["version"])
+          expected_build = int(vj["build"])
+
+          with open("Info.plist", "rb") as f:
+              plist = plistlib.load(f)
+          plist_ver = str(plist["CFBundleShortVersionString"])
+          plist_build = int(plist["CFBundleVersion"])
+
+          with open("Sources/VelaShot/AppCoordinator.swift", "r", encoding="utf-8") as f:
+              src = f.read()
+          m_ver = re.search(r'fallbackVersion\s*=\s*"([^"]+)"', src)
+          m_build = re.search(r'fallbackBuild\s*=\s*(\d+)', src)
+          if not m_ver or not m_build:
+              sys.exit("ERROR: Could not locate fallbackVersion/fallbackBuild in AppCoordinator.swift")
+          code_ver = m_ver.group(1)
+          code_build = int(m_build.group(1))
+
+          if not (expected_ver == plist_ver == code_ver):
+              sys.exit(f"ERROR: Version mismatch: version.json={expected_ver}, Info.plist={plist_ver}, AppCoordinator={code_ver}")
+          if not (expected_build == plist_build == code_build):
+              sys.exit(f"ERROR: Build mismatch: version.json={expected_build}, Info.plist={plist_build}, AppCoordinator={code_build}")
+          print(f"Version parity verified: v{expected_ver} (build {expected_build})")
+          PY
+
+      - name: Enforce VelaShotCore Foundation-only import boundary
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import pathlib, re, sys
+
+          violations = []
+          for swift_file in sorted(pathlib.Path("Sources/VelaShotCore").rglob("*.swift")):
+              for lineno, line in enumerate(swift_file.read_text(encoding="utf-8").splitlines(), 1):
+                  m = re.match(r'^\s*(?:@\w+\s+)*import\s+([A-Za-z0-9_.]+)', line)
+                  if m and m.group(1) != "Foundation":
+                      violations.append(f"{swift_file}:{lineno}: forbidden import '{m.group(1)}'")
+          if violations:
+              sys.exit("ERROR: VelaShotCore must only import Foundation:\n" + "\n".join(violations))
+          print("VelaShotCore Foundation-only import guard passed.")
+          PY
+
+      - name: Validate scripts, plist, and localization parity
+        run: |
+          bash -n scripts/*.sh
+          plutil -lint Info.plist
+          plutil -lint Sources/VelaShot/Resources/zh-Hans.lproj/Localizable.strings
+          plutil -lint Sources/VelaShot/Resources/en.lproj/Localizable.strings
+          /usr/bin/python3 - <<'PY'
+          import plistlib, subprocess, sys
+
+          def load_strings(path):
+              xml = subprocess.check_output(["plutil", "-convert", "xml1", "-o", "-", path])
+              return plistlib.loads(xml)
+
+          zh = load_strings("Sources/VelaShot/Resources/zh-Hans.lproj/Localizable.strings")
+          en = load_strings("Sources/VelaShot/Resources/en.lproj/Localizable.strings")
+          missing_en = sorted(set(zh) - set(en))
+          missing_zh = sorted(set(en) - set(zh))
+          if missing_en or missing_zh:
+              if missing_en:
+                  print("Missing in en.lproj:", missing_en, file=sys.stderr)
+              if missing_zh:
+                  print("Missing in zh-Hans.lproj:", missing_zh, file=sys.stderr)
+              sys.exit(1)
+          print(f"Localization parity verified: {len(zh)} keys in zh-Hans & en.")
+          PY
+
+      - name: Run headless unit tests
+        run: swift test
+
+      - name: Package & verify release VelaShot.app bundle
+        run: ./scripts/package-app.sh --skip-dmg --sign-identity -

@@ -1,0 +1,418 @@
+/* VelaShot Localized Strings (en) */
+
+/* MARK: - Brand & Common (app.*, common.*) */
+"app.name" = "VelaShot";
+"app.tagline" = "Open-source native macOS screenshot, scrolling capture, offline OCR & floating pin tool";
+"app.preferences_title" = "VelaShot Settings";
+
+"common.ok" = "OK";
+"common.cancel" = "Cancel";
+"common.done" = "Done";
+"common.close" = "Close";
+"common.save" = "Save";
+"common.copy" = "Copy";
+"common.copied" = "Copied to Clipboard";
+"common.delete" = "Delete";
+"common.reset" = "Reset";
+"common.restore_defaults" = "Restore Defaults";
+"common.open" = "Open";
+"common.reveal_in_finder" = "Reveal in Finder";
+"common.retry" = "Retry";
+"common.add" = "Add";
+"common.edit" = "Edit";
+"common.enabled" = "Enabled";
+"common.disabled" = "Disabled";
+"common.none" = "None";
+"common.all" = "All";
+"common.default" = "Default";
+"common.version" = "Version";
+"common.build" = "Build";
+
+/* MARK: - Menu Bar Actions (menu.*) */
+"menu.capture_area" = "Capture Area";
+"menu.capture_scroll" = "Scrolling Capture";
+"menu.capture_ocr" = "Offline OCR";
+"menu.capture_delay_3s" = "Delayed Capture (3s)";
+"menu.capture_delay_5s" = "Delayed Capture (5s)";
+"menu.capture_repeat_last" = "Repeat Last Selection";
+"menu.pin_clipboard" = "Pin Clipboard";
+"menu.paste_groups" = "Paste Groups";
+"menu.paste_groups.new" = "New Paste Group…";
+"menu.paste_groups.show_all" = "Show All Pins";
+"menu.paste_groups.hide_all" = "Hide All Pins";
+"menu.disable_all_mouse_through" = "Disable All Mouse-Through";
+"menu.close_all_pins" = "Close All Pins";
+"menu.settings" = "Settings…";
+"menu.operation_guide" = "Interactive Guide";
+"menu.check_updates" = "Check for Updates…";
+"menu.quit" = "Quit VelaShot";
+
+/* MARK: - Capture Overlay HUD (overlay.*) */
+"overlay.magnifier.title" = "Pixel Magnifier";
+"overlay.magnifier.position" = "X:%d Y:%d";
+"overlay.magnifier.size" = "%d × %d";
+"overlay.magnifier.hint" = "C Copy · ⇧ %@ · Tab Layer";
+"overlay.hover.full_screen" = "Full Screen";
+"overlay.color.copy" = "Press C to Copy Color";
+"overlay.color.switch_format" = "Press Shift to Cycle Format";
+"overlay.color.copied" = "Copied color %@";
+"overlay.color.format_switched" = "Color Format: %@";
+"overlay.color.format.hex" = "HEX";
+"overlay.color.format.rgb" = "RGB";
+"overlay.color.format.hsl" = "HSL";
+"overlay.color.format.swiftui" = "SwiftUI Color";
+"overlay.window_mode.independent" = "Independent Window (Rounded · No Shadow)";
+"overlay.window_mode.flat_crop" = "Frozen Screen Free Crop";
+"overlay.window_mode.with_shadow" = "Independent Window (Soft Shadow)";
+"overlay.window_mode.toggle_shadow" = "Toggle Window Shadow";
+"overlay.window_mode.rounded_badge" = "Rounded";
+"overlay.window_mode.shadow_badge" = "Rounded + Shadow";
+"overlay.history.banner" = "History %d/%d";
+"overlay.strength.badge" = "Strength %d%%";
+"overlay.multi_window.selected_hint" = "%d Windows Selected · Shift+Click to toggle · Enter to confirm";
+"overlay.hint.multi_window_shift" = "Hold Shift and click to combine multiple windows";
+"overlay.hint.nudge_pixels" = "Arrow keys / WASD to nudge selection by 1px";
+"overlay.hint.history_playback" = "Press , / . to cycle capture history";
+"overlay.hint.confirm_enter" = "Enter / Double-click to Copy · Esc to Cancel";
+"overlay.ruler.title" = "Screen Pixel Ruler";
+"overlay.ruler.hint" = "Press arrow keys to measure element edges; click to stamp";
+"overlay.ruler.stamp" = "Stamp Ruler";
+"overlay.ruler.unit_px" = "px";
+"overlay.ruler.unit_pt" = "pt";
+"overlay.delay.countdown" = "Capturing in %ds…";
+"overlay.delay.cancel" = "Press Esc to cancel timer";
+"overlay.drm_protected_notice" = "DRM-protected content is masked as black by macOS ScreenCaptureKit";
+
+/* MARK: - Scrolling Capture HUD (scroll.*) */
+"scroll.title" = "Scrolling Capture";
+"scroll.status.manual_ready" = "Manual Scroll Ready — scroll trackpad or wheel to stitch live";
+"scroll.status.auto_scrolling" = "Auto-Scrolling & Stitching…";
+"scroll.status.paused" = "Scrolling Paused";
+"scroll.status.stitching" = "Compositing Full-Resolution Image…";
+"scroll.status.bottom_reached" = "Bottom Reached";
+"scroll.status.limit_reached" = "Safety height/frame limit reached — stopped cleanly";
+"scroll.hint.space_auto_scroll" = "Press Space for Auto-Scroll · Move mouse anytime to pause";
+"scroll.hint.move_mouse_to_pause" = "Move mouse or press Space to pause";
+"scroll.hint.no_ax_manual_only" = "Accessibility not granted — using manual scroll mode";
+"scroll.hint.no_ax_buttons" = "Accessibility not granted — scroll manually or open System Settings to enable Auto-Scroll";
+"scroll.action.auto_scroll" = "Auto-Scroll";
+"scroll.action.pause" = "Pause";
+"scroll.action.resume" = "Resume";
+"scroll.action.done" = "Done";
+"scroll.action.cancel" = "Cancel";
+"scroll.action.crop_edges" = "Trim Top/Bottom Edges";
+"scroll.action.grant_ax" = "Grant Accessibility…";
+"scroll.badge.manual" = "Manual Ready";
+"scroll.badge.auto" = "Auto-Scrolling";
+"scroll.badge.paused" = "Paused";
+"scroll.badge.low_texture" = "Low Texture";
+"scroll.badge.bottom" = "Bottom Reached";
+"scroll.badge.limit" = "Limit Reached";
+"scroll.badge.compositing" = "Compositing";
+"scroll.counter.height" = "Height %d px";
+"scroll.counter.frames" = "%d frames";
+"scroll.counter.summary" = "%d px · %d frames";
+"scroll.tip.low_confidence" = "Low-texture or complex region detected — trim edges in editor if needed";
+"scroll.tip.sticky_excluded" = "Sticky headers/footers and scrollbars excluded automatically";
+
+/* MARK: - Annotation Toolbar Tools (tool.*) */
+"tool.select" = "Select & Edit";
+"tool.rect" = "Rectangle";
+"tool.ellipse" = "Ellipse";
+"tool.line" = "Line";
+"tool.arrow" = "Arrow";
+"tool.freehand" = "Freehand";
+"tool.highlighter" = "Highlighter";
+"tool.text" = "Text";
+"tool.step" = "Step Counter";
+"tool.mosaic" = "Mosaic";
+"tool.blur" = "Gaussian Blur";
+"tool.spotlight" = "Spotlight";
+"tool.smart_erase" = "Smart Erase";
+"tool.curtain" = "Pixel Curtain";
+"tool.ruler" = "Pixel Ruler";
+"tool.backdrop" = "Backdrop";
+"tool.downscale_1x" = "1x Downscale";
+"tool.ocr" = "Offline OCR";
+"tool.scroll_mode" = "Scrolling Capture";
+"tool.undo" = "Undo";
+"tool.redo" = "Redo";
+"tool.copy" = "Copy";
+"tool.save" = "Save";
+"tool.pin" = "Pin";
+"tool.edit_in_window" = "Edit in Window";
+"tool.stroke_width" = "Stroke Width";
+"tool.font_size" = "Font Size";
+"tool.color_picker" = "Color";
+"tool.fill" = "Fill";
+"tool.fill_tooltip" = "Toggle Fill / Background";
+"tool.strength" = "Strength";
+"tool.spotlight_dimming" = "Dimming Strength (Keys 1–9)";
+"tool.text_placeholder" = "Enter text…";
+
+/* MARK: - Standalone Editor & Backdrop (editor.*, backdrop.*) */
+"editor.window_title" = "VelaShot Editor";
+"editor.zoom_fit" = "Zoom to Fit";
+"editor.fit_short" = "Fit";
+"editor.zoom_actual" = "Actual Size (100%)";
+"editor.crop_top" = "Crop Top";
+"editor.crop_bottom" = "Crop Bottom";
+"editor.trim.reset" = "Reset Top/Bottom Trim";
+"editor.export.saved" = "Saved to %@";
+"editor.export.copied" = "Image Copied to Clipboard";
+"editor.export.copy_failed" = "Failed to copy image to clipboard — please try again";
+"editor.export.failed" = "Export failed: %@";
+"capture.failed" = "Screen capture failed: %@";
+
+"backdrop.title" = "Backdrop Beautifier";
+"backdrop.preset" = "Preset";
+"backdrop.preset.vela_ocean" = "Vela Ocean";
+"backdrop.preset.sea_glass" = "Sea Glass";
+"backdrop.preset.sea_mist" = "Sea Mist";
+"backdrop.preset.midnight" = "Midnight";
+"backdrop.preset.midnight_slate" = "Midnight Slate";
+"backdrop.preset.porcelain" = "Porcelain";
+"backdrop.preset.sunset" = "Sunset";
+"backdrop.preset.sunset_coral" = "Sunset Coral";
+"backdrop.preset.aurora_violet" = "Aurora Violet";
+"backdrop.padding" = "Padding";
+"backdrop.corner_radius" = "Corner Radius";
+"backdrop.shadow" = "Shadow";
+"backdrop.shadow_opacity" = "Shadow Opacity";
+"backdrop.angle" = "Gradient Angle";
+"backdrop.ratio" = "Aspect Ratio";
+"backdrop.ratio.auto" = "Auto";
+
+/* MARK: - Offline OCR & QR (ocr.*) */
+"ocr.title" = "Offline OCR & QR Recognition";
+"ocr.recognizing" = "Recognizing locally…";
+"ocr.copied_text" = "Recognized & copied text (%d chars)";
+"ocr.no_text_found" = "No recognizable text or QR code found";
+"ocr.qr_detected" = "QR Code Detected";
+"ocr.qr_copy" = "Copy QR Payload";
+"ocr.qr_open_url" = "Open Link in Browser";
+"ocr.open_qr_link" = "Open Link";
+"ocr.failed" = "Offline OCR failed: %@";
+"ocr.offline_badge" = "100% On-Device Apple Vision · Zero Disk Logs";
+
+/* MARK: - Floating Pin Window & Context Menu (pin.*) */
+"pin.zoom" = "Zoom";
+"pin.zoom_in" = "Zoom In";
+"pin.zoom_out" = "Zoom Out";
+"pin.zoom_reset" = "Reset to 100%";
+"pin.rotate" = "Rotate";
+"pin.rotate_cw" = "Rotate 90° Clockwise";
+"pin.rotate_ccw" = "Rotate 90° Counterclockwise";
+"pin.flip" = "Flip";
+"pin.flip_horizontal" = "Flip Horizontal";
+"pin.flip_vertical" = "Flip Vertical";
+"pin.opacity" = "Opacity";
+"pin.opacity_reset" = "Reset Opacity to 100%";
+"pin.mouse_through" = "Enable Mouse-Through";
+"pin.mouse_through_disable" = "Disable Mouse-Through";
+"pin.refresh" = "Refresh Pin (Keep Annotations)";
+"pin.annotate" = "Annotate In-Place";
+"pin.ocr" = "Extract Text (Offline OCR)";
+"pin.backdrop" = "Beautify with Backdrop";
+"pin.follow_all_spaces" = "Follow All Spaces";
+"pin.lock_current_space" = "Lock to Current Space";
+"pin.fold" = "Fold to Thumbnail";
+"pin.unfold" = "Unfold Pin";
+"pin.groups" = "Paste Groups";
+"pin.move_to_group" = "Move to Group";
+"pin.solo" = "Solo This Pin";
+"pin.exit_solo" = "Exit Solo Mode";
+"pin.copy_image" = "Copy Image";
+"pin.copy_text" = "Copy Text";
+"pin.copy_color" = "Copy Color";
+"pin.reopen_last" = "Reopen Last Closed Pin";
+"pin.solo.banner" = "Solo Mode Active — Other pins are temporarily hidden";
+"pin.card.stats" = "%d lines · %d chars";
+"pin.refresh_failed" = "Failed to refresh pin: %@";
+"pin.save_as" = "Save As…";
+"pin.close" = "Close Pin";
+"pin.group.default" = "Default Group";
+"pin.group.new" = "New Group…";
+"pin.group.numbered" = "Group %d";
+"pin.badge.mouse_through" = "Mouse-Through Active (%@ to disable)";
+"pin.badge.refreshed" = "Pin image refreshed";
+"pin.clipboard_empty" = "No image, text, or color value found on clipboard";
+
+/* MARK: - Settings Tabs & Preferences (settings.*) */
+"settings.tab.general" = "General";
+"settings.tab.hotkeys" = "Hotkeys";
+"settings.tab.scrolling" = "Scrolling";
+"settings.tab.pin" = "Pin";
+"settings.tab.output" = "Output";
+"settings.tab.permissions" = "Permissions";
+"settings.tab.updates" = "Updates";
+"settings.tab.about" = "About";
+
+"settings.general.section_app" = "Application & Appearance";
+"settings.general.launch_at_login" = "Launch at Login";
+"settings.general.launch_requires_approval" = "Approval required in System Settings → General → Login Items & Extensions";
+"settings.general.launch_dev_binary" = "Launch at Login is only available when running from an assembled VelaShot.app bundle";
+"settings.general.appearance" = "Appearance";
+"settings.general.appearance.system" = "System";
+"settings.general.appearance.light" = "Light";
+"settings.general.appearance.dark" = "Dark";
+"settings.general.language" = "Language";
+"settings.general.language.system" = "System Default";
+"settings.general.section_capture" = "Capture Behavior";
+"settings.general.window_capture_style" = "Single-Window Capture Style";
+"settings.general.window_capture_style.independent" = "Native Rounded Corners (No Shadow)";
+"settings.general.window_capture_style.flat_crop" = "Flat Frozen Screen Crop";
+"settings.general.window_capture_style.with_shadow" = "Rounded Corners + Soft Shadow";
+"settings.general.include_cursor" = "Include Mouse Cursor";
+"settings.general.delay_seconds" = "Default Delay Timer (Seconds)";
+"settings.general.default_color_format" = "Default Color Picker Format";
+"settings.general.history_limit" = "In-Memory Capture History Limit";
+"settings.capture.multi_window_key" = "Shift + Click";
+
+"settings.hotkeys.section_preset" = "Hotkey Preset";
+"settings.hotkeys.preset" = "Quick Preset";
+"settings.hotkeys.preset.option_family" = "VelaShot Option Family (⌥, Conflict-Free)";
+"settings.hotkeys.preset.snipaste_classic" = "Snipaste Classic (F1 / F3)";
+"settings.hotkeys.fn_note" = "Tip: On MacBook keyboards, hold Fn with F1/F3 unless \"Use F1, F2, etc. keys as standard function keys\" is enabled in System Settings.";
+"settings.hotkeys.section_bindings" = "Global Hotkeys";
+"settings.hotkeys.area_capture" = "Capture Area";
+"settings.hotkeys.pin" = "Pin Clipboard / Selection";
+"settings.hotkeys.scroll_capture" = "Scrolling Capture";
+"settings.hotkeys.ocr" = "Offline OCR";
+"settings.hotkeys.toggle_mouse_through" = "Toggle / Disable Mouse-Through";
+"settings.hotkeys.record_placeholder" = "Press shortcut…";
+"settings.hotkeys.conflict_warning" = "Shortcut is used by macOS or another app — click to record a new one";
+
+"settings.scrolling.section_guardrails" = "Stitching Safety Guardrails";
+"settings.scrolling.max_height" = "Maximum Stitched Height (px)";
+"settings.scrolling.max_frames" = "Maximum Captured Frames";
+"settings.scrolling.max_memory" = "Strip Memory Budget (MB)";
+"settings.scrolling.section_autoscroll" = "Auto-Scroll Tuning";
+"settings.scrolling.auto_step" = "Scroll Step (px)";
+"settings.scrolling.auto_interval" = "Capture Interval (ms)";
+"settings.scrolling.bottom_frames" = "Bottom-Out Consecutive Duplicate Frames";
+"settings.scrolling.exclude_sticky" = "Auto-Exclude Sticky Headers, Footers & Scrollbars";
+"settings.scrolling.exclude_sticky_desc" = "Detects stationary bands between frames to eliminate ghosting from sticky navbars and scrollbars";
+
+"settings.pin.section_behavior" = "Pin Behavior";
+"settings.pin.double_click_action" = "Double-Click Pin Action";
+"settings.pin.double_click.close_or_hide" = "Close / Hide Pin";
+"settings.pin.double_click.fold_thumbnail" = "Fold into Compact Thumbnail";
+"settings.pin.follow_all_spaces" = "Follow All Desktop Spaces by Default (Above Fullscreen)";
+"settings.pin.default_opacity" = "Default Pin Opacity";
+"settings.pin.groups_management" = "Paste Groups";
+
+"settings.output.section_export" = "Format & Resolution";
+"settings.output.format" = "Default Export Format";
+"settings.output.jpeg_quality" = "JPEG Quality";
+"settings.output.downscale_1x" = "Downscale Retina 2x to 1x by Default";
+"settings.output.downscale_1x_desc" = "Keep off for native 2x Retina crispness; you can still toggle 1x per capture from the toolbar";
+"settings.output.section_archive" = "Auto-Archive & Naming";
+"settings.output.auto_archive" = "Auto-Archive Captures to Disk on Confirm";
+"settings.output.auto_archive_dir" = "Auto-Archive Folder";
+"settings.output.choose_folder" = "Choose Folder…";
+"settings.output.filename_template" = "Filename Template";
+"settings.output.filename_template_hint" = "Tokens: {date}, {time}, {app}, {w}, {h}";
+
+"settings.about.title" = "About VelaShot";
+"settings.about.subtitle" = "100% Native Swift · Zero Third-Party Dependencies · MIT Open Source · Zero Telemetry";
+"settings.about.license" = "License: MIT License";
+"settings.about.website" = "Visit VelaCloud Website";
+"settings.about.privacy_statement" = "All screenshots, scrolling stitching, and Vision OCR run strictly in local memory with zero cloud uploads or sensitive disk logs.";
+"settings.about.shortcuts_reference" = "Quick Shortcuts Reference";
+
+/* MARK: - Permissions Guidance (permission.*) */
+"permission.title" = "System Permissions";
+"permission.subtitle" = "VelaShot minimizes system access: Screen Recording is required to capture, while Accessibility is completely optional.";
+"permission.status.granted" = "Granted";
+"permission.status.not_granted" = "Not Granted";
+"permission.badge.required" = "Required";
+"permission.badge.optional" = "Optional Enhancement";
+"permission.screen_recording.title" = "Screen Recording";
+"permission.screen_recording.desc" = "Required by macOS ScreenCaptureKit for area capture, window capture, scrolling capture, offline OCR, and refreshing floating pins. All frames stay in local memory.";
+"permission.screen_recording.prompt_needed" = "Screen Recording permission is required to capture your screen. You may need to relaunch VelaShot after enabling it.";
+"permission.accessibility.title" = "Accessibility";
+"permission.accessibility.desc" = "Optional enhancement used only for auto-scroll wheel injection during scrolling capture and fine-grained sub-UI element detection.";
+"permission.accessibility.optional_note" = "Without Accessibility, area capture, window detection, offline OCR, floating pins, and manual scrolling capture all continue to work normally.";
+"permission.action.open_settings" = "Open System Settings";
+"permission.action.request" = "Request Access";
+"permission.action.recheck" = "Recheck Status";
+"permission.relaunch_hint" = "After enabling VelaShot in System Settings → Privacy & Security, you may need to quit and reopen the app.";
+"permission.relaunch_app" = "Relaunch VelaShot";
+
+/* MARK: - Accessibility Labels (a11y.*) */
+"a11y.color_swatch" = "Color swatch %@";
+"a11y.decrease_size" = "Decrease size";
+"a11y.increase_size" = "Increase size";
+"a11y.zoom_out" = "Zoom out";
+"a11y.zoom_in" = "Zoom in";
+"a11y.cancel_new_group" = "Cancel new group";
+
+/* MARK: - Software Updates (update.*) */
+"update.title" = "Software Updates";
+"update.check_now" = "Check for Updates Now";
+"update.auto_check" = "Automatically Check for Updates";
+"update.auto_check_desc" = "Silently checks after launch with zero idle polling and zero screenshot uploads or telemetry";
+"update.current_version" = "Current Version";
+"update.last_checked_never" = "Last checked: Never";
+"update.last_checked" = "Last checked: %@";
+"update.status.checking" = "Connecting to VelaCloud update service…";
+"update.status.up_to_date" = "You're up to date";
+"update.status.available" = "Update Available: v%@";
+"update.status.downloading" = "Downloading update…";
+"update.status.verifying" = "Verifying SHA-256 integrity of VelaShot v%@…";
+"update.status.ready" = "Update Ready to Install";
+"update.status.installing" = "Installing VelaShot v%@ and preparing to relaunch…";
+"update.status.error" = "Update check failed: %@";
+"update.action.download" = "Download & Update";
+"update.action.install_relaunch" = "Install & Relaunch";
+"update.action.skip_version" = "Skip This Version";
+"update.action.download_page" = "Visit Download Page";
+"update.security_note" = "All updates enforce HTTPS and SHA-256 verification. Auto-check can be turned off anytime.";
+"update.sha256_verified" = "SHA-256 Verified";
+
+/* MARK: - Interactive Spotlight Guide (guide.*) */
+"guide.help_full_tooltip" = "Interactive Guide";
+"guide.help_page_tooltip" = "View Guide for This Page";
+"guide.action.skip" = "Skip";
+"guide.action.skip_a11y" = "Skip Interactive Guide";
+"guide.action.previous" = "Back";
+"guide.action.next" = "Next";
+"guide.action.finish" = "Done";
+"guide.progress.step_a11y" = "Step %d";
+
+"guide.step.sidebar.title" = "Workspace & Menu Bar Control Center";
+"guide.step.sidebar.body" = "VelaShot lives in your menu bar for instant area capture, scrolling screenshots, offline OCR, and floating pins. Use this sidebar to configure every workflow.";
+"guide.step.sidebar.tip" = "Left-click the menu bar icon for the 2×2 Control Center & Paste Groups, or right-click for quick actions. Use ← / → and Esc anytime to navigate this tour.";
+
+"guide.step.general.title" = "Appearance, Language & Capture Habits";
+"guide.step.general.body" = "Configure Launch at Login, Light/Dark Liquid Glass appearance, and bilingual UI here. Below, tune single-window rounded style, cursor inclusion, timer delay, and default color format.";
+"guide.step.general.tip" = "Inside the capture overlay, press C to copy color, Shift to cycle HEX/RGB/HSL/SwiftUI, Arrows or WASD for 1px nudging, and , / . to replay capture history.";
+
+"guide.step.hotkeys.title" = "Global Hotkeys & Offline OCR";
+"guide.step.hotkeys.body" = "Switch between the conflict-free Option-key preset and Snipaste Classic (F1 / F3) in one click, or click any shortcut pill below to record bindings for capture, scrolling, OCR, and pinning.";
+"guide.step.hotkeys.tip" = "Enjoy 120Hz window detection, Tab / ⇧Tab element cycling, Shift+Click multi-window compositing, in-place vector annotations, pixel ruler, smart erase, and on-device Vision OCR / QR parsing.";
+
+"guide.step.scrolling.title" = "Scrolling Capture & Guardrails";
+"guide.step.scrolling.body" = "Set maximum stitched height, frame count, and strip memory limits for rock-solid long captures. Below, fine-tune auto-scroll step, sampling interval, and bottom-out thresholds.";
+"guide.step.scrolling.tip" = "Scroll manually with trackpad or wheel to stitch live; with Accessibility enabled, press Space for auto-scroll and move the mouse to pause. Sticky navbars and scrollbars are stripped automatically.";
+
+"guide.step.pin.title" = "Floating Pins, Groups & Mouse-Through";
+"guide.step.pin.body" = "Float screenshots, clipboard images, text, or color swatches above all apps. Configure double-click close or thumbnail fold, Follow All Spaces (even over fullscreen), default opacity, and Paste Groups.";
+"guide.step.pin.tip" = "Right-click any pin to zoom, rotate, flip, enter Solo focus, or press ⌘R to Refresh Pin while keeping annotations. Toggle Mouse-Through off anytime with ⇧⌥X or the menu bar banner.";
+
+"guide.step.output.title" = "Export Quality, Backdrop & Auto-Archive";
+"guide.step.output.body" = "Choose default PNG, JPEG, or TIFF format, JPEG quality, and optional Retina 2x → 1x downscaling. Below, enable automatic background archiving with customizable filename tokens.";
+"guide.step.output.tip" = "Press ⌘E on any capture or pin to open the Standalone Editor for Backdrop gradient frames, rounded corners, soft shadows, and top/bottom scrolling trim.";
+
+"guide.step.permissions.title" = "Minimal Permissions & Local Privacy";
+"guide.step.permissions.body" = "VelaShot minimizes system access: only Screen Recording is required for capture, while Accessibility is completely optional for auto-scroll and sub-UI element probing. Click Recheck Status anytime.";
+"guide.step.permissions.tip" = "All screenshots, stitching, and Vision OCR stay 100% in local memory with zero cloud uploads or sensitive disk logs. If a grant doesn't activate immediately, click Relaunch VelaShot below.";
+
+"guide.step.updates.title" = "Verified Updates & Atomic Install";
+"guide.step.updates.body" = "Check for updates silently every 12 / 24 / 72 hours with zero idle polling, or check manually anytime. Review localized release notes and install with one-click atomic relaunch.";
+"guide.step.updates.tip" = "Every release enforces HTTPS, SHA-256 verification, and code-signature parity checks. Non-mandatory versions can also be skipped here.";
+
+"guide.step.about.title" = "Shortcuts Reference & Revisit Anytime";
+"guide.step.about.body" = "Explore VelaShot's open-source details, privacy pledge, and the Quick Shortcuts Reference card right below for fast lookup of nudging, multi-window, and color-picker keys.";
+"guide.step.about.tip" = "Click the \"?\" button in the sidebar or beside any page header—or pick Interactive Guide from the menu bar—to replay this walkthrough anytime.";
