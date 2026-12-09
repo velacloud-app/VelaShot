@@ -129,61 +129,89 @@ public struct PixelBuffer: Equatable, Sendable {
         let totalPixels = width * height
         let bpp = format.bytesPerPixel
         let requiredSrcBytes = (height - 1) * bytesPerRow + width * bpp
-        let out = [UInt8](unsafeUninitializedCapacity: totalPixels) { dstBuf, initializedCount in
-            bytes.withUnsafeBufferPointer { srcBuf in
-                guard let srcBase = srcBuf.baseAddress,
-                      let dstBase = dstBuf.baseAddress,
-                      srcBuf.count >= requiredSrcBytes else {
-                    return
-                }
-                switch format {
-                case .luma8:
-                    if bytesPerRow == width {
-                        memcpy(dstBase, srcBase, totalPixels)
-                    } else {
-                        for y in 0..<height {
-                            memcpy(
-                                dstBase.advanced(by: y * width),
-                                srcBase.advanced(by: y * bytesPerRow),
-                                width
-                            )
-                        }
-                    }
-                case .rgba8:
-                    for y in 0..<height {
-                        let srcRow = srcBase.advanced(by: y * bytesPerRow)
-                        let dstRow = dstBase.advanced(by: y * width)
-                        var x = 0
-                        var srcOff = 0
-                        while x < width {
-                            let r = Int(srcRow[srcOff])
-                            let g = Int(srcRow[srcOff + 1])
-                            let b = Int(srcRow[srcOff + 2])
-                            dstRow[x] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
-                            x += 1
-                            srcOff += 4
-                        }
-                    }
-                case .bgra8:
-                    for y in 0..<height {
-                        let srcRow = srcBase.advanced(by: y * bytesPerRow)
-                        let dstRow = dstBase.advanced(by: y * width)
-                        var x = 0
-                        var srcOff = 0
-                        while x < width {
-                            let b = Int(srcRow[srcOff])
-                            let g = Int(srcRow[srcOff + 1])
-                            let r = Int(srcRow[srcOff + 2])
-                            dstRow[x] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
-                            x += 1
-                            srcOff += 4
-                        }
-                    }
-                }
-                initializedCount = totalPixels
+        let srcFormat = format
+        let srcWidth = width
+        let srcHeight = height
+        let srcStride = bytesPerRow
+        let out = [UInt8](unsafeUninitializedCapacity: totalPixels) { (dstBuf: inout UnsafeMutableBufferPointer<UInt8>, initializedCount: inout Int) in
+            guard let dstBase = dstBuf.baseAddress else {
+                initializedCount = 0
+                return
             }
+            let written: Int = bytes.withUnsafeBufferPointer { srcBuf in
+                guard let srcBase = srcBuf.baseAddress,
+                      srcBuf.count >= requiredSrcBytes else {
+                    return 0
+                }
+                Self.writeLuma8(
+                    srcBase: srcBase,
+                    dstBase: dstBase,
+                    format: srcFormat,
+                    width: srcWidth,
+                    height: srcHeight,
+                    bytesPerRow: srcStride
+                )
+                return totalPixels
+            }
+            initializedCount = written
         }
         return PixelBuffer(width: width, height: height, format: .luma8, bytesPerRow: width, bytes: out)
+    }
+
+    private static func writeLuma8(
+        srcBase: UnsafePointer<UInt8>,
+        dstBase: UnsafeMutablePointer<UInt8>,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) {
+        switch format {
+        case .luma8:
+            if bytesPerRow == width {
+                memcpy(dstBase, srcBase, width * height)
+            } else {
+                for y in 0..<height {
+                    memcpy(
+                        dstBase.advanced(by: y * width),
+                        srcBase.advanced(by: y * bytesPerRow),
+                        width
+                    )
+                }
+            }
+        case .rgba8:
+            for y in 0..<height {
+                let srcRow = srcBase.advanced(by: y * bytesPerRow)
+                let dstRow = dstBase.advanced(by: y * width)
+                var x = 0
+                var srcOff = 0
+                while x < width {
+                    let r = Int(srcRow[srcOff])
+                    let g = Int(srcRow[srcOff + 1])
+                    let b = Int(srcRow[srcOff + 2])
+                    let weighted: Int = 77 * r + 150 * g + 29 * b
+                    dstRow[x] = UInt8(truncatingIfNeeded: weighted >> 8)
+                    x += 1
+                    srcOff += 4
+                }
+            }
+        case .bgra8:
+            for y in 0..<height {
+                let srcRow = srcBase.advanced(by: y * bytesPerRow)
+                let dstRow = dstBase.advanced(by: y * width)
+                var x = 0
+                var srcOff = 0
+                while x < width {
+                    let b = Int(srcRow[srcOff])
+                    let g = Int(srcRow[srcOff + 1])
+                    let r = Int(srcRow[srcOff + 2])
+                    let weighted: Int = 77 * r + 150 * g + 29 * b
+                    dstRow[x] = UInt8(truncatingIfNeeded: weighted >> 8)
+                    x += 1
+                    srcOff += 4
+                }
+            }
+        }
     }
 
     /// Extracts a cropped tight-stride slice using exact intersection with valid buffer bounds.
@@ -208,12 +236,15 @@ public struct PixelBuffer: Equatable, Sendable {
         let dstStride = finalW * bpp
         let totalBytes = dstStride * finalH
         let requiredSrcBytes = (y1 + finalH - 1) * bytesPerRow + x1 * bpp + dstStride
-        let out = [UInt8](unsafeUninitializedCapacity: totalBytes) { dstBuf, initializedCount in
-            bytes.withUnsafeBufferPointer { srcBuf in
+        let out = [UInt8](unsafeUninitializedCapacity: totalBytes) { (dstBuf: inout UnsafeMutableBufferPointer<UInt8>, initializedCount: inout Int) in
+            guard let dstBase = dstBuf.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            let written: Int = bytes.withUnsafeBufferPointer { srcBuf in
                 guard let srcBase = srcBuf.baseAddress,
-                      let dstBase = dstBuf.baseAddress,
                       srcBuf.count >= requiredSrcBytes else {
-                    return
+                    return 0
                 }
                 if x1 == 0 && finalW == width && bytesPerRow == dstStride {
                     memcpy(dstBase, srcBase.advanced(by: y1 * bytesPerRow), totalBytes)
@@ -224,8 +255,9 @@ public struct PixelBuffer: Equatable, Sendable {
                         memcpy(dstPtr, srcPtr, dstStride)
                     }
                 }
-                initializedCount = totalBytes
+                return totalBytes
             }
+            initializedCount = written
         }
         return PixelBuffer(width: finalW, height: finalH, format: format, bytesPerRow: dstStride, bytes: out)
     }
@@ -246,12 +278,15 @@ public struct PixelBuffer: Equatable, Sendable {
         let scaleX = Double(width) / Double(targetW)
         let scaleY = Double(height) / Double(targetH)
         let requiredSrcBytes = (height - 1) * bytesPerRow + width * bpp
-        let out = [UInt8](unsafeUninitializedCapacity: totalBytes) { dstBuf, initializedCount in
-            bytes.withUnsafeBufferPointer { srcBuf in
+        let out = [UInt8](unsafeUninitializedCapacity: totalBytes) { (dstBuf: inout UnsafeMutableBufferPointer<UInt8>, initializedCount: inout Int) in
+            guard let dstBase = dstBuf.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            let written: Int = bytes.withUnsafeBufferPointer { srcBuf in
                 guard let srcBase = srcBuf.baseAddress,
-                      let dstBase = dstBuf.baseAddress,
                       srcBuf.count >= requiredSrcBytes else {
-                    return
+                    return 0
                 }
                 for dy in 0..<targetH {
                     let sy = min(height - 1, Int((Double(dy) + 0.5) * scaleY))
@@ -266,8 +301,9 @@ public struct PixelBuffer: Equatable, Sendable {
                         }
                     }
                 }
-                initializedCount = totalBytes
+                return totalBytes
             }
+            initializedCount = written
         }
         return PixelBuffer(width: targetW, height: targetH, format: format, bytesPerRow: dstStride, bytes: out)
     }
