@@ -144,6 +144,10 @@ public struct CaptureSnapshot: @unchecked Sendable {
 /// Modern macOS 15+ ScreenCaptureKit & Accessibility capture service for VelaShot.
 /// PRIVACY INVARIANT: Never logs captured pixel data, window titles, or sensitive user content.
 public final class ScreenCaptureService: @unchecked Sendable {
+    private struct UncheckedCGWindowListBox: @unchecked Sendable {
+        let entries: [[String: Any]]?
+    }
+
     private let logger: MemoryLogRing?
     private let ownPID: pid_t
 
@@ -231,8 +235,13 @@ public final class ScreenCaptureService: @unchecked Sendable {
         excludingWindowIDs: Set<CGWindowID> = [],
         includeCursor: Bool = false
     ) async throws -> CaptureSnapshot {
-        let layout = await MainActor.run { self.currentDisplayLayout() }
+        // Kick off WindowServer's front-to-back CGWindowList IPC and MainActor display layout lookup
+        // concurrently with SCShareableContent discovery and SCScreenshotManager display captures.
+        async let cgWindowListBox = Self.fetchOnScreenCGWindowList()
+        async let layoutTask = MainActor.run { self.currentDisplayLayout() }
+
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let layout = await layoutTask
 
         let excludedWindows = content.windows.filter { window in
             excludingWindowIDs.contains(window.windowID) || window.owningApplication?.processID == ownPID
@@ -320,11 +329,13 @@ public final class ScreenCaptureService: @unchecked Sendable {
             return lhs.displayID < rhs.displayID
         }
 
+        let preFetchedCGWindowList = (await cgWindowListBox).entries
         let finalLayout = DisplayLayoutSnapshot(displays: sortedFrames.map(\.descriptor))
         let candidates = extractWindowCandidates(
             from: content.windows,
             displays: finalLayout.displays,
-            excludingWindowIDs: excludingWindowIDs
+            excludingWindowIDs: excludingWindowIDs,
+            preFetchedCGWindowList: preFetchedCGWindowList
         )
 
         logger?.info(
@@ -977,10 +988,19 @@ public final class ScreenCaptureService: @unchecked Sendable {
         return (image: image, scale: scale)
     }
 
+    private nonisolated static func fetchOnScreenCGWindowList() async -> UncheckedCGWindowListBox {
+        let entries = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]]
+        return UncheckedCGWindowListBox(entries: entries)
+    }
+
     private func extractWindowCandidates(
         from windows: [SCWindow],
         displays: [DisplayDescriptor],
-        excludingWindowIDs: Set<CGWindowID>
+        excludingWindowIDs: Set<CGWindowID>,
+        preFetchedCGWindowList: [[String: Any]]? = nil
     ) -> [WindowCandidate] {
         let excludedUInt32 = Set(excludingWindowIDs.map { UInt32($0) })
         let scByID: [CGWindowID: SCWindow] = Dictionary(
@@ -990,7 +1010,9 @@ public final class ScreenCaptureService: @unchecked Sendable {
 
         // Prefer WindowServer's authoritative front-to-back CGWindowList (which includes `kCGWindowAlpha`,
         // exact compositing Z-order, popovers, context menus, Dock, and Menu Bar) enriched with SCWindow metadata.
-        if let cgList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+        let resolvedCGList = preFetchedCGWindowList
+            ?? (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]])
+        if let cgList = resolvedCGList,
            !cgList.isEmpty {
             var result: [WindowCandidate] = []
             result.reserveCapacity(cgList.count)

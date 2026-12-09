@@ -282,10 +282,20 @@ public struct HoverTargetIndex: Sendable {
     public static let maxElementsPerWindow: Int = 512
     public static let probeCellSize: Double = 8.0
 
+    private struct RectBucketKey: Hashable, Sendable {
+        let x: Int
+        let y: Int
+        let r: Int
+        let b: Int
+    }
+
+    private static let dedupBucketSize: Double = 8.0
+
     public let displayBounds: Rect2D
     public let windows: [HoverWindowEntry]
 
     private var elementsByWindowID: [UInt32: [Rect2D]] = [:]
+    private var dedupBucketsByWindowID: [UInt32: [RectBucketKey: [Rect2D]]] = [:]
     private var prescannedWindowIDs: Set<UInt32> = []
     private var probedCells: Set<ProbeCell> = []
 
@@ -344,11 +354,14 @@ public struct HoverTargetIndex: Sendable {
         guard !clipBounds.isEmpty else { return 0 }
 
         var existing = elementsByWindowID[windowID] ?? []
+        var buckets = dedupBucketsByWindowID[windowID] ?? [:]
         var inserted = 0
 
         for raw in rects {
             let clipped = raw.standardized.intersection(clipBounds)
-            guard clipped.width >= Self.minimumElementExtent,
+            guard clipped.x.isFinite, clipped.y.isFinite,
+                  clipped.width.isFinite, clipped.height.isFinite,
+                  clipped.width >= Self.minimumElementExtent,
                   clipped.height >= Self.minimumElementExtent else {
                 continue
             }
@@ -356,8 +369,8 @@ public struct HoverTargetIndex: Sendable {
             if Self.rectsNearlyEqual(clipped, clipBounds, tolerance: Self.duplicateEdgeTolerance) {
                 continue
             }
-            // Deduplicate against already cached elements for this window.
-            if existing.contains(where: { Self.rectsNearlyEqual($0, clipped, tolerance: Self.duplicateEdgeTolerance) }) {
+            // O(1) expected quantized spatial-hash deduplication against already cached elements.
+            if Self.containsNearDuplicate(clipped, in: buckets) {
                 continue
             }
 
@@ -365,11 +378,15 @@ public struct HoverTargetIndex: Sendable {
                 // Keep smaller, more specific elements when hitting the cap by replacing the largest if smaller.
                 if let largestIdx = existing.indices.max(by: { Self.area(existing[$0]) < Self.area(existing[$1]) }),
                    Self.area(clipped) < Self.area(existing[largestIdx]) {
+                    let evicted = existing[largestIdx]
+                    Self.removeFromBuckets(evicted, in: &buckets)
                     existing[largestIdx] = clipped
+                    Self.insertIntoBuckets(clipped, in: &buckets)
                     inserted += 1
                 }
             } else {
                 existing.append(clipped)
+                Self.insertIntoBuckets(clipped, in: &buckets)
                 inserted += 1
             }
         }
@@ -384,6 +401,7 @@ public struct HoverTargetIndex: Sendable {
                 return lhs.y < rhs.y
             }
             elementsByWindowID[windowID] = existing
+            dedupBucketsByWindowID[windowID] = buckets
         }
         return inserted
     }
@@ -451,6 +469,72 @@ public struct HoverTargetIndex: Sendable {
     /// Number of cached sub-element rects currently indexed for `windowID`.
     public func cachedElementCount(forWindowID windowID: UInt32) -> Int {
         elementsByWindowID[windowID]?.count ?? 0
+    }
+
+    @inline(__always)
+    private static func bucketCoord(_ value: Double) -> Int {
+        Int(floor(value / dedupBucketSize))
+    }
+
+    @inline(__always)
+    private static func bucketKey(for rect: Rect2D) -> RectBucketKey {
+        RectBucketKey(
+            x: bucketCoord(rect.minX),
+            y: bucketCoord(rect.minY),
+            r: bucketCoord(rect.maxX),
+            b: bucketCoord(rect.maxY)
+        )
+    }
+
+    private static func insertIntoBuckets(_ rect: Rect2D, in buckets: inout [RectBucketKey: [Rect2D]]) {
+        buckets[bucketKey(for: rect), default: []].append(rect)
+    }
+
+    private static func removeFromBuckets(_ rect: Rect2D, in buckets: inout [RectBucketKey: [Rect2D]]) {
+        let key = bucketKey(for: rect)
+        guard var list = buckets[key], let idx = list.firstIndex(of: rect) else { return }
+        list.remove(at: idx)
+        if list.isEmpty {
+            buckets.removeValue(forKey: key)
+        } else {
+            buckets[key] = list
+        }
+    }
+
+    /// Checks only the quantized spatial buckets within `±duplicateEdgeTolerance` of all four edges.
+    /// Because `2 * duplicateEdgeTolerance = 4.0 < dedupBucketSize = 8.0`, each axis spans at most
+    /// 2 buckets (average ~1.5 per axis), guaranteeing exact `duplicateEdgeTolerance` semantics in O(1) expected time.
+    private static func containsNearDuplicate(
+        _ rect: Rect2D,
+        in buckets: [RectBucketKey: [Rect2D]]
+    ) -> Bool {
+        guard !buckets.isEmpty else { return false }
+        let pad = duplicateEdgeTolerance + 1e-6
+        let xLo = bucketCoord(rect.minX - pad)
+        let xHi = bucketCoord(rect.minX + pad)
+        let yLo = bucketCoord(rect.minY - pad)
+        let yHi = bucketCoord(rect.minY + pad)
+        let rLo = bucketCoord(rect.maxX - pad)
+        let rHi = bucketCoord(rect.maxX + pad)
+        let bLo = bucketCoord(rect.maxY - pad)
+        let bHi = bucketCoord(rect.maxY + pad)
+
+        for bx in xLo...xHi {
+            for by in yLo...yHi {
+                for br in rLo...rHi {
+                    for bb in bLo...bHi {
+                        if let candidates = buckets[RectBucketKey(x: bx, y: by, r: br, b: bb)] {
+                            for existing in candidates {
+                                if rectsNearlyEqual(existing, rect, tolerance: duplicateEdgeTolerance) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     @inline(__always)

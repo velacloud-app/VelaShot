@@ -96,7 +96,6 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
     private var cachedUnderlayImage: CGImage?
 
     private var intensityPreviewTask: Task<Void, Never>?
-    private var backdropPreviewTask: Task<Void, Never>?
 
     private var zoomScale: CGFloat = 1.0
     private nonisolated(unsafe) var keyMonitor: Any?
@@ -209,8 +208,6 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
         removeKeyMonitor()
         intensityPreviewTask?.cancel()
         intensityPreviewTask = nil
-        backdropPreviewTask?.cancel()
-        backdropPreviewTask = nil
 
         if closeWindow {
             canvasView?.commitActiveTextIfNeeded()
@@ -946,8 +943,9 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
         guard let baseImg = trimmedBaseImage, let req = currentRequest else { return }
         let logical = contentLogicalSize
 
-        // Pre-render base + pixel-mutating/spotlight elements + backdrop into cached underlay;
-        // vector elements draw live on top at 120Hz for effortless interactive manipulation.
+        // Pre-render ONLY content (base + pixel-mutating/spotlight elements, WITHOUT backdrop) into cached underlay;
+        // Backdrop gradient/shadow/rounded clip run live at 120Hz on GPU in `EditorUnderlayLayerView`,
+        // and vector elements draw live on top.
         var underlayElements = document.elements.filter {
             AnnotationCanvasRenderer.isPixelMutatingKind($0.kind) || $0.kind == .spotlight
         }
@@ -956,8 +954,8 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
             underlayElements[idx].intensity = override.intensity
         }
 
-        if underlayElements.isEmpty && !backdropStyle.enabled {
-            // Fast short-circuit: zero redundant 300 MB copy when opening a scrolling screenshot or vector-only edits.
+        if underlayElements.isEmpty {
+            // Zero-copy fast path even when Backdrop is enabled!
             cachedUnderlayImage = baseImg
         } else {
             cachedUnderlayImage = AnnotationCanvasRenderer.render(
@@ -965,7 +963,7 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
                 logicalSize: logical,
                 captureScale: req.captureScale,
                 elements: underlayElements,
-                backdrop: backdropStyle.enabled ? backdropStyle : nil,
+                backdrop: nil,
                 downscaleTo1x: false
             )
         }
@@ -981,6 +979,7 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
         let totalLogical = CGSize(width: logical.width + pad * 2, height: logical.height + pad * 2)
 
         canvas.underlayImage = cachedUnderlayImage
+        canvas.backdropStyle = backdropStyle
         canvas.contentLogicalSize = logical
         canvas.contentOffset = CGPoint(x: pad, y: pad)
         canvas.backdropCornerRadius = backdropStyle.enabled ? CGFloat(max(0.0, backdropStyle.cornerRadius)) : 0.0
@@ -1000,6 +999,7 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
             height: max(1, (totalLogical.height * zoomScale).rounded())
         )
         canvas.setFrameSize(scaledSize)
+        canvas.syncUnderlayPresentation()
         window?.invalidateCursorRects(for: canvas)
         canvas.refreshCanvasDisplay()
     }
@@ -1218,16 +1218,16 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
         if isBackdropDrawerVisible && !backdropStyle.enabled {
             backdropStyle.enabled = true
             backdropEnableSwitch?.state = .on
-            rebuildUnderlayAndRefreshCanvas()
+            syncCanvasView()
+            updateWindowTitle()
         }
         updateToolbarState()
     }
 
     @objc private func handleBackdropSwitchChanged(_ sender: NSSwitch) {
         backdropStyle.enabled = (sender.state == .on)
-        backdropPreviewTask?.cancel()
-        backdropPreviewTask = nil
-        rebuildUnderlayAndRefreshCanvas()
+        syncCanvasView()
+        updateWindowTitle()
         updateToolbarState()
     }
 
@@ -1242,9 +1242,8 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
         backdropEnableSwitch?.state = .on
         backdropAngleSlider?.doubleValue = preset.angleDegrees
         backdropAngleLabel?.stringValue = "\(Int(preset.angleDegrees.rounded()))°"
-        backdropPreviewTask?.cancel()
-        backdropPreviewTask = nil
-        rebuildUnderlayAndRefreshCanvas()
+        syncCanvasView()
+        updateWindowTitle()
         updateToolbarState()
     }
 
@@ -1274,22 +1273,10 @@ public final class EditorWindowController: NSObject, NSWindowDelegate {
             backdropEnableSwitch?.state = .on
         }
 
-        let eventType = NSApp.currentEvent?.type
-        let isDragging = (eventType == .leftMouseDragged || eventType == .leftMouseDown)
+        // Pure GPU live update (<0.05 ms) — never re-runs pixel filters or rasterizes Backdrop on CPU/GPU!
+        syncCanvasView()
+        updateWindowTitle()
         updateToolbarState()
-
-        if isDragging {
-            backdropPreviewTask?.cancel()
-            backdropPreviewTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 33_000_000)
-                guard let self, !Task.isCancelled else { return }
-                self.rebuildUnderlayAndRefreshCanvas()
-            }
-        } else {
-            backdropPreviewTask?.cancel()
-            backdropPreviewTask = nil
-            rebuildUnderlayAndRefreshCanvas()
-        }
     }
 
     @objc private func handleTrimSliderChanged(_ sender: NSSlider) {
@@ -2290,14 +2277,55 @@ fileprivate protocol EditorCanvasViewDelegate: AnyObject {
 
 @MainActor
 private final class EditorUnderlayLayerView: NSView {
+    private static let maxTileDimension = 8_192
+
     private static let disabledActions: [String: CAAction] = [
         "bounds": NSNull(),
         "position": NSNull(),
         "frame": NSNull(),
         "contents": NSNull(),
         "magnificationFilter": NSNull(),
-        "minificationFilter": NSNull()
+        "minificationFilter": NSNull(),
+        "colors": NSNull(),
+        "startPoint": NSNull(),
+        "endPoint": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+        "cornerRadius": NSNull(),
+        "masksToBounds": NSNull(),
+        "borderWidth": NSNull(),
+        "borderColor": NSNull(),
+        "shadowColor": NSNull(),
+        "shadowOpacity": NSNull(),
+        "shadowRadius": NSNull(),
+        "shadowOffset": NSNull(),
+        "shadowPath": NSNull(),
+        "sublayers": NSNull()
     ]
+
+    private static let sRGBSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let shadowBlackCG: CGColor =
+        CGColor(colorSpace: sRGBSpace, components: [0, 0, 0, 1]) ?? CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+    private static let rimHighlightCG: CGColor =
+        CGColor(colorSpace: sRGBSpace, components: [1, 1, 1, 0.2]) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0.2)
+
+    private struct ImageTile {
+        let layer: CALayer
+        let pixelRect: CGRect
+    }
+
+    private let gradientLayer = CAGradientLayer()
+    private let shadowHostLayer = CALayer()
+    private let contentClipLayer = CALayer()
+    private var tiles: [ImageTile] = []
+    private var currentSourceImage: CGImage?
+
+    private var currentBackdrop: BackdropStyle = BackdropStyle()
+    private var currentContentLogicalSize: CGSize = .zero
+    private var currentContentOffset: CGPoint = .zero
+    private var currentZoomScale: CGFloat = 1.0
+    private var currentNearestMagnification: Bool = false
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -2306,8 +2334,22 @@ private final class EditorUnderlayLayerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.contentsGravity = .resize
         layer?.actions = Self.disabledActions
+        layer?.masksToBounds = false
+
+        gradientLayer.actions = Self.disabledActions
+        gradientLayer.isHidden = true
+
+        shadowHostLayer.actions = Self.disabledActions
+        shadowHostLayer.masksToBounds = false
+        shadowHostLayer.shadowColor = Self.shadowBlackCG
+
+        contentClipLayer.actions = Self.disabledActions
+        contentClipLayer.masksToBounds = false
+
+        shadowHostLayer.addSublayer(contentClipLayer)
+        layer?.addSublayer(gradientLayer)
+        layer?.addSublayer(shadowHostLayer)
     }
 
     @available(*, unavailable)
@@ -2315,19 +2357,270 @@ private final class EditorUnderlayLayerView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(image: CGImage?, nearestMagnification: Bool) {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncContentsScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncContentsScale()
+    }
+
+    override func layout() {
+        super.layout()
+        applyGeometryAndStyle()
+    }
+
+    func update(
+        image: CGImage?,
+        backdrop: BackdropStyle,
+        contentLogicalSize: CGSize,
+        contentOffset: CGPoint,
+        zoomScale: CGFloat,
+        nearestMagnification: Bool
+    ) {
+        currentBackdrop = backdrop
+        currentContentLogicalSize = contentLogicalSize
+        currentContentOffset = contentOffset
+        currentZoomScale = zoomScale
+        currentNearestMagnification = nearestMagnification
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.contents = image
-        layer?.magnificationFilter = nearestMagnification ? .nearest : .linear
-        layer?.minificationFilter = .trilinear
+
+        if image !== currentSourceImage {
+            rebuildImageTiles(for: image)
+        }
+
+        let magFilter: CALayerContentsFilter = nearestMagnification ? .nearest : .linear
+        for tile in tiles {
+            tile.layer.magnificationFilter = magFilter
+            tile.layer.minificationFilter = .trilinear
+        }
+
+        applyGeometryAndStyle()
         CATransaction.commit()
+    }
+
+    func releaseResources() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rebuildImageTiles(for: nil)
+        gradientLayer.isHidden = true
+        shadowHostLayer.shadowOpacity = 0
+        shadowHostLayer.shadowPath = nil
+        CATransaction.commit()
+    }
+
+    private func syncContentsScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.contentsScale = scale
+        shadowHostLayer.contentsScale = scale
+        contentClipLayer.contentsScale = scale
+        CATransaction.commit()
+    }
+
+    private func rebuildImageTiles(for image: CGImage?) {
+        for tile in tiles {
+            tile.layer.contents = nil
+            tile.layer.removeFromSuperlayer()
+        }
+        tiles.removeAll(keepingCapacity: false)
+        currentSourceImage = image
+
+        guard let image, image.width > 0, image.height > 0 else { return }
+
+        let imgW = image.width
+        let imgH = image.height
+        let magFilter: CALayerContentsFilter = currentNearestMagnification ? .nearest : .linear
+
+        if imgW <= Self.maxTileDimension && imgH <= Self.maxTileDimension {
+            let tileLayer = CALayer()
+            tileLayer.actions = Self.disabledActions
+            tileLayer.contentsGravity = .resize
+            tileLayer.contents = image
+            tileLayer.magnificationFilter = magFilter
+            tileLayer.minificationFilter = .trilinear
+            contentClipLayer.addSublayer(tileLayer)
+            tiles.append(ImageTile(layer: tileLayer, pixelRect: CGRect(x: 0, y: 0, width: imgW, height: imgH)))
+            return
+        }
+
+        // Zero-copy tiled GPU strips for ultra-tall scrolling screenshots (up to 60,000+ px) or ultra-wide panoramas.
+        var ty = 0
+        while ty < imgH {
+            let th = min(Self.maxTileDimension, imgH - ty)
+            var tx = 0
+            while tx < imgW {
+                let tw = min(Self.maxTileDimension, imgW - tx)
+                let cropRect = CGRect(x: tx, y: ty, width: tw, height: th)
+                if let slice = image.cropping(to: cropRect) {
+                    let tileLayer = CALayer()
+                    tileLayer.actions = Self.disabledActions
+                    tileLayer.contentsGravity = .resize
+                    tileLayer.contents = slice
+                    tileLayer.magnificationFilter = magFilter
+                    tileLayer.minificationFilter = .trilinear
+                    contentClipLayer.addSublayer(tileLayer)
+                    tiles.append(ImageTile(layer: tileLayer, pixelRect: cropRect))
+                }
+                tx += tw
+            }
+            ty += th
+        }
+    }
+
+    private func applyGeometryAndStyle() {
+        let viewBounds = bounds
+        let backdrop = currentBackdrop
+        let zoom = max(0.05, currentZoomScale)
+
+        let contentW = currentContentLogicalSize.width * zoom
+        let contentH = currentContentLogicalSize.height * zoom
+        let contentFrame: CGRect
+        if contentW > 0.5 && contentH > 0.5 {
+            contentFrame = CGRect(
+                x: currentContentOffset.x * zoom,
+                y: currentContentOffset.y * zoom,
+                width: contentW,
+                height: contentH
+            )
+        } else {
+            contentFrame = viewBounds
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        // 1. Live GPU Linear Gradient (exact CSS angle mapping preserving pixel-space angle at any aspect ratio).
+        if backdrop.enabled {
+            gradientLayer.isHidden = false
+            gradientLayer.frame = viewBounds
+            gradientLayer.colors = [
+                AnnotationCanvasRenderer.cgColor(from: backdrop.startColor, alphaOverride: 1.0),
+                AnnotationCanvasRenderer.cgColor(from: backdrop.endColor, alphaOverride: 1.0)
+            ]
+            let (startPt, endPt) = Self.gradientEndpoints(
+                angleDegrees: backdrop.angleDegrees,
+                width: viewBounds.width,
+                height: viewBounds.height
+            )
+            gradientLayer.startPoint = startPt
+            gradientLayer.endPoint = endPt
+        } else {
+            gradientLayer.isHidden = true
+        }
+
+        // 2. Shadow host layer & rounded content clip layer.
+        shadowHostLayer.frame = contentFrame
+        let localContentRect = CGRect(origin: .zero, size: contentFrame.size)
+        contentClipLayer.frame = localContentRect
+
+        let scaledCorner: CGFloat
+        if backdrop.enabled {
+            let rawCorner = CGFloat(max(0.0, backdrop.cornerRadius)) * zoom
+            scaledCorner = min(rawCorner, min(contentFrame.width, contentFrame.height) * 0.5)
+        } else {
+            scaledCorner = 0
+        }
+
+        contentClipLayer.cornerRadius = scaledCorner
+        contentClipLayer.masksToBounds = backdrop.enabled && scaledCorner > 0.5
+        if backdrop.enabled && scaledCorner > 0.5 {
+            contentClipLayer.borderColor = Self.rimHighlightCG
+            contentClipLayer.borderWidth = max(1.0, zoom)
+        } else {
+            contentClipLayer.borderWidth = 0
+            contentClipLayer.borderColor = nil
+        }
+
+        if backdrop.enabled {
+            let shadowRadiusPt = CGFloat(max(0.0, backdrop.shadowRadius)) * zoom
+            let shadowAlpha = Float(min(1.0, max(0.0, backdrop.shadowOpacity)))
+            if shadowRadiusPt > 0.1 && shadowAlpha > 0.005 && localContentRect.width > 0.5 && localContentRect.height > 0.5 {
+                shadowHostLayer.shadowOpacity = shadowAlpha
+                // Core Animation `shadowRadius` is Gaussian sigma; matches CoreGraphics `blur: B` (`sigma ≈ B * 0.5`).
+                shadowHostLayer.shadowRadius = shadowRadiusPt * 0.5
+                // In Core Animation on macOS, negative height shifts shadow downward (matching OverlayMagnifierView).
+                shadowHostLayer.shadowOffset = CGSize(width: 0, height: -shadowRadiusPt * 0.32)
+                shadowHostLayer.shadowPath = CGPath(
+                    roundedRect: localContentRect,
+                    cornerWidth: scaledCorner,
+                    cornerHeight: scaledCorner,
+                    transform: nil
+                )
+            } else {
+                shadowHostLayer.shadowOpacity = 0
+                shadowHostLayer.shadowPath = nil
+            }
+        } else {
+            shadowHostLayer.shadowOpacity = 0
+            shadowHostLayer.shadowPath = nil
+        }
+
+        // 3. Position GPU image tile(s) inside `contentClipLayer` (standard bottom-left CALayer geometry).
+        if let src = currentSourceImage, src.width > 0, src.height > 0 {
+            let imgW = CGFloat(src.width)
+            let imgH = CGFloat(src.height)
+            let cW = localContentRect.width
+            let cH = localContentRect.height
+
+            if tiles.count == 1 {
+                tiles[0].layer.frame = localContentRect
+            } else {
+                for tile in tiles {
+                    let r = tile.pixelRect
+                    let x0 = cW * (r.minX / imgW)
+                    let x1 = cW * (r.maxX / imgW)
+                    let topY = cH * (r.minY / imgH)
+                    let botY = cH * (r.maxY / imgH)
+                    // Flip top-left pixel rows into `contentClipLayer`'s bottom-left coordinate space.
+                    let y0 = cH - botY
+                    let y1 = cH - topY
+                    tile.layer.frame = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+                }
+            }
+        }
+
+        CATransaction.commit()
+    }
+
+    /// Computes normalized `CAGradientLayer` endpoints (bottom-left `(0,0)` → top-right `(1,1)`) that reproduce
+    /// `AnnotationCanvasRenderer.applyBackdrop`'s exact pixel-space linear gradient at any aspect ratio.
+    private static func gradientEndpoints(
+        angleDegrees: Double,
+        width: CGFloat,
+        height: CGFloat
+    ) -> (CGPoint, CGPoint) {
+        let w = Double(max(1, width))
+        let h = Double(max(1, height))
+        let radians = ((angleDegrees.isFinite ? angleDegrees : 135.0) - 90.0) * .pi / 180.0
+        let dx = cos(radians)
+        let dy = -sin(radians) // Bottom-left CALayer coordinate space (+Y up)
+        let halfDiag = hypot(w, h) * 0.5
+
+        let kx = dx * w
+        let ky = dy * h
+        let denom = kx * kx + ky * ky
+        guard denom > 1e-6 else {
+            return (CGPoint(x: 0, y: 1), CGPoint(x: 1, y: 0))
+        }
+
+        let a = (halfDiag * kx) / denom
+        let b = (halfDiag * ky) / denom
+        return (
+            CGPoint(x: 0.5 - a, y: 0.5 - b),
+            CGPoint(x: 0.5 + a, y: 0.5 + b)
+        )
     }
 }
 
 @MainActor
 private final class EditorVectorOverlayView: NSView {
-    var onDraw: ((CGContext) -> Void)?
+    var onDraw: ((CGContext, NSRect) -> Void)?
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -2347,27 +2640,23 @@ private final class EditorVectorOverlayView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        onDraw?(ctx)
+        onDraw?(ctx, dirtyRect)
     }
 }
 
 @MainActor
 private final class EditorCanvasView: NSView, NSTextFieldDelegate {
     private static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
-    private static let maxGPUTextureDimension = 16_384
 
     weak var delegate: EditorCanvasViewDelegate?
 
-    var underlayImage: CGImage? {
-        didSet { syncUnderlayLayer() }
-    }
+    var underlayImage: CGImage?
+    var backdropStyle: BackdropStyle = BackdropStyle()
     var contentLogicalSize: CGSize = .zero
     var contentOffset: CGPoint = .zero
     var backdropCornerRadius: CGFloat = 0
     var captureScale: Double = 2.0
-    var zoomScale: CGFloat = 1.0 {
-        didSet { syncUnderlayLayer() }
-    }
+    var zoomScale: CGFloat = 1.0
     var document: AnnotationDocument = AnnotationDocument()
     var languageOverride: String?
 
@@ -2388,7 +2677,6 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
 
     private let underlayLayerView: EditorUnderlayLayerView
     private let vectorOverlayView: EditorVectorOverlayView
-    private var usesGPUUnderlayLayer: Bool = false
 
     private var draftElement: AnnotationElement?
     private var dragOriginLogical: Point2D?
@@ -2433,8 +2721,8 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
 
         underlayLayerView.autoresizingMask = [.width, .height]
         vectorOverlayView.autoresizingMask = [.width, .height]
-        vectorOverlayView.onDraw = { [weak self] ctx in
-            self?.drawVectorContent(in: ctx)
+        vectorOverlayView.onDraw = { [weak self] ctx, dirtyRect in
+            self?.drawVectorContent(in: ctx, dirtyRect: dirtyRect)
         }
         addSubview(underlayLayerView)
         addSubview(vectorOverlayView)
@@ -2449,16 +2737,15 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
         vectorOverlayView.needsDisplay = true
     }
 
-    private func syncUnderlayLayer() {
-        if let img = underlayImage,
-           img.width <= Self.maxGPUTextureDimension,
-           img.height <= Self.maxGPUTextureDimension {
-            usesGPUUnderlayLayer = true
-            underlayLayerView.update(image: img, nearestMagnification: zoomScale >= 2.0)
-        } else {
-            usesGPUUnderlayLayer = false
-            underlayLayerView.update(image: nil, nearestMagnification: false)
-        }
+    func syncUnderlayPresentation() {
+        underlayLayerView.update(
+            image: underlayImage,
+            backdrop: backdropStyle,
+            contentLogicalSize: contentLogicalSize,
+            contentOffset: contentOffset,
+            zoomScale: zoomScale,
+            nearestMagnification: zoomScale >= 2.0
+        )
     }
 
     @objc func copy(_ sender: Any?) {
@@ -2509,7 +2796,7 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
     func releaseResources() {
         removeInlineTextField()
         underlayImage = nil
-        underlayLayerView.update(image: nil, nearestMagnification: false)
+        underlayLayerView.releaseResources()
         vectorOverlayView.onDraw = nil
         draftElement = nil
         liveRulerMeasurement = nil
@@ -2599,24 +2886,22 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
         }
     }
 
-    // MARK: - Drawing (GPU-Separated Underlay + Crisp Vector Overlay)
+    // MARK: - Drawing (100% GPU-Composited Tiled Underlay & Backdrop + DirtyRect-Culled Vector Overlay)
 
-    private func drawVectorContent(in ctx: CGContext) {
-        // 1. Only draw underlay on CPU when image exceeds Metal's 16,384 px texture limit (gigantic scrolls).
-        //    Normal & standard scrolling screenshots are composited on GPU by `underlayLayerView` at 0 CPU cost!
-        if !usesGPUUnderlayLayer, let underlay = underlayImage {
-            ctx.saveGState()
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1.0, y: -1.0)
-            ctx.interpolationQuality = zoomScale >= 2.0 ? .none : .high
-            ctx.draw(underlay, in: CGRect(origin: .zero, size: bounds.size))
-            ctx.restoreGState()
-        }
-
-        // 2. Draw vector annotations in content-local logical coordinates (clipped to rounded content card if backdrop active).
+    private func drawVectorContent(in ctx: CGContext, dirtyRect: NSRect) {
+        // 1. Draw vector annotations in content-local logical coordinates (clipped to rounded content card if backdrop active).
+        //    Underlay image (even 60,000+ px scrolling captures) & Backdrop gradient/shadow/clip are 100% GPU-composited by `underlayLayerView`.
         ctx.saveGState()
         ctx.scaleBy(x: zoomScale, y: zoomScale)
         ctx.translateBy(x: contentOffset.x, y: contentOffset.y)
+
+        let invZoom = 1.0 / max(0.05, zoomScale)
+        let localDirtyRect = CGRect(
+            x: dirtyRect.minX * invZoom - contentOffset.x,
+            y: dirtyRect.minY * invZoom - contentOffset.y,
+            width: dirtyRect.width * invZoom,
+            height: dirtyRect.height * invZoom
+        )
 
         let contentRect = CGRect(origin: .zero, size: contentLogicalSize)
         if backdropCornerRadius > 0.5 {
@@ -2642,10 +2927,13 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
             if let draft = draftElement, draft.id == element.id {
                 continue
             }
+            if let drawBounds = conservativeDrawBounds(for: element), !drawBounds.intersects(localDirtyRect) {
+                continue
+            }
             AnnotationCanvasRenderer.drawVectorElement(element, in: ctx, logicalSize: contentLogicalSize)
         }
 
-        // 3. Draw active draft element (vector or preview outline for pixel-mutating tools).
+        // 2. Draw active draft element (vector or preview outline for pixel-mutating tools).
         if let draft = draftElement {
             if AnnotationCanvasRenderer.isPixelMutatingKind(draft.kind) || draft.kind == .spotlight {
                 if draft.kind == .curtain {
@@ -2658,7 +2946,7 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // 4. Draw live Screen Pixel Ruler preview when .ruler tool is active.
+        // 3. Draw live Screen Pixel Ruler preview when .ruler tool is active.
         if activeTool == .ruler, let ruler = liveRulerMeasurement {
             let hEl = ruler.makeHorizontalRulerAnnotation(color: activeColor, strokeWidth: 1.5, fontSize: 11)
             let vEl = ruler.makeVerticalRulerAnnotation(color: activeColor, strokeWidth: 1.5, fontSize: 11)
@@ -2666,18 +2954,40 @@ private final class EditorCanvasView: NSView, NSTextFieldDelegate {
             AnnotationCanvasRenderer.drawVectorElement(vEl, in: ctx, logicalSize: contentLogicalSize)
         }
 
-        // 5. Draw selection box and resize handles for selected element only in `.select` mode.
+        // 4. Draw selection box and resize handles for selected element only in `.select` mode.
         if activeTool == .select, let selected = document.selectedElement, selected.id != editingTextElementID {
             let displayed = (draftElement?.id == selected.id) ? (draftElement ?? selected) : selected
             drawSelectionChrome(for: displayed, in: ctx)
         }
 
-        // 6. Lightweight horizontal dashed trim guide lines during continuous trim slider drag.
+        // 5. Lightweight horizontal dashed trim guide lines during continuous trim slider drag.
         if showTrimGuides {
             drawTrimPreviewGuides(in: ctx, contentRect: contentRect)
         }
 
         ctx.restoreGState()
+    }
+
+    /// Returns a conservative content-local bounding rect for dirtyRect culling, or `nil` when an element
+    /// (such as an unmeasured text node) must not be culled.
+    private func conservativeDrawBounds(for element: AnnotationElement) -> CGRect? {
+        if element.kind == .text {
+            let r = element.rect.standardized
+            guard r.width > 12.0, r.height > 12.0 else { return nil }
+            let margin = CGFloat(max(24.0, element.strokeWidth * 4.0 + element.fontSize * 2.5))
+            return CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
+                .insetBy(dx: -margin, dy: -margin)
+        }
+
+        let b = element.boundingBox
+        let margin: CGFloat
+        if element.kind == .ruler {
+            margin = CGFloat(max(120.0, element.strokeWidth * 4.0 + element.fontSize * 8.0))
+        } else {
+            margin = CGFloat(max(24.0, element.strokeWidth * 5.0 + element.fontSize * 2.0))
+        }
+        return CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+            .insetBy(dx: -margin, dy: -margin)
     }
 
     private func drawTrimPreviewGuides(in ctx: CGContext, contentRect: CGRect) {

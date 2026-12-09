@@ -29,8 +29,8 @@ public struct OperationGuideLaunchRequest: Equatable, Sendable {
 /// `velashot://` deep-link routes, lightweight HUD toast feedback, and VelaCloud auto-updater.
 @MainActor
 public final class AppCoordinator: ObservableObject {
-    public static let fallbackVersion = "0.2.8"
-    public static let fallbackBuild = 10
+    public static let fallbackVersion = "0.3.0"
+    public static let fallbackBuild = 11
 
     // MARK: - Published UI State
 
@@ -168,7 +168,8 @@ public final class AppCoordinator: ObservableObject {
 
         captureTask?.cancel()
         captureTask = nil
-        overlayController.dismiss()
+        ExportService.flushPendingClipboardBeforeTermination()
+        overlayController.teardownAndPurgePool()
         scrollingController.cancel()
         editorController.close()
         pinManager.closeAllPins()
@@ -434,6 +435,8 @@ public final class AppCoordinator: ObservableObject {
         if isCaptureInFlightDebounced() { return }
         lastCaptureTriggerUptime = ProcessInfo.processInfo.systemUptime
         cancelActiveCaptureSessionIfNeeded()
+        // Prewarm Apple Vision ANE model lazily on first OCR trigger (zero idle memory before first OCR).
+        VisionOCRService.prewarmIfNeeded(logger: logRing)
         captureAndPresentOverlay(intent: .ocr, initialSelection: nil)
     }
 

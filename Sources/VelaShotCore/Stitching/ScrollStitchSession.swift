@@ -64,6 +64,23 @@ public struct ScrollStitchProgress: Equatable, Sendable {
     }
 }
 
+/// Final stitched canvas dimensions and tight-stride byte layout.
+public struct StitchedImageLayout: Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let format: PixelFormat
+    public let bytesPerRow: Int
+    public let totalBytes: Int
+
+    public init(width: Int, height: Int, format: PixelFormat, bytesPerRow: Int, totalBytes: Int) {
+        self.width = width
+        self.height = height
+        self.format = format
+        self.bytesPerRow = bytesPerRow
+        self.totalBytes = totalBytes
+    }
+}
+
 /// Append-only incremental scrolling screenshot stitcher.
 ///
 /// Retains only newly scrolled active strips `[activeBottom - deltaY ..< activeBottom]` per frame,
@@ -96,7 +113,10 @@ public final class ScrollStitchSession {
     private var stripBytesTotal: Int = 0
 
     private var lastFrame: PixelBuffer?
+    private var lastFooterStrip: PixelBuffer?
+    private var lastFooterStartY: Int = 0
     private var lastFrameLuma: PixelBuffer?
+    private var lastAlignProfile: StripAligner.FrameProfileCache?
 
     private var hasLockedStickyBands: Bool = false
     private var lockedStickyTop: Int = 0
@@ -131,7 +151,10 @@ public final class ScrollStitchSession {
         stitchedBodyHeight = 0
         stripBytesTotal = 0
         lastFrame = nil
+        lastFooterStrip = nil
+        lastFooterStartY = 0
         lastFrameLuma = nil
+        lastAlignProfile = nil
         hasLockedStickyBands = false
         lockedStickyTop = 0
         lockedStickyBottom = 0
@@ -209,7 +232,10 @@ public final class ScrollStitchSession {
             committedActiveBottom = frameHeight
 
             lastFrame = normalized
+            lastFooterStrip = nil
+            lastFooterStartY = frameHeight
             lastFrameLuma = normalized.toLuma8()
+            lastAlignProfile = nil
             lastDeltaY = 0
             lastConfidence = 1.0
             lowConfidenceWarning = false
@@ -231,11 +257,15 @@ public final class ScrollStitchSession {
         let currentFrameIndex = frameCount
         let currLuma = frame.toLuma8()
 
-        // Step 1: Detect sticky bands and check frame identity.
+        // Step 1: Detect sticky bands and check frame identity (monotonic shrinking once bands are locked).
         let candidateBands: StickyBands
         let detectorSawIdentical: Bool
         if config.excludeStickyHeadersAndFooters {
-            let analysis = stickyDetector.analyze(previous: previousLuma, current: currLuma)
+            let analysis = stickyDetector.analyze(
+                previous: previousLuma,
+                current: currLuma,
+                priorBands: hasLockedStickyBands ? detectedStickyBands : nil
+            )
             detectorSawIdentical = analysis.isIdenticalFrame
             if analysis.isIdenticalFrame {
                 candidateBands = detectedStickyBands
@@ -259,11 +289,13 @@ public final class ScrollStitchSession {
             return recordIdenticalFrame(ignoreBottomOut: ignoreBottomOut)
         }
 
-        // Step 3: Estimate vertical displacement inside the active content region.
-        let alignment = aligner.align(
+        // Step 3: Estimate vertical displacement inside the active content region using temporal prior & cached profile.
+        let (alignment, currAlignProfile) = aligner.align(
             previous: previousLuma,
             current: currLuma,
-            stickyBands: candidateBands
+            stickyBands: candidateBands,
+            predictedDeltaY: lastDeltaY > 0 ? lastDeltaY : nil,
+            cachedPreviousProfile: lastAlignProfile
         )
 
         if alignment.isIdenticalFrame {
@@ -404,7 +436,10 @@ public final class ScrollStitchSession {
 
         lastDeltaY = clampedSliceHeight
         lastFrame = normalizeTightStride(frame)
+        lastFooterStrip = nil
+        lastFooterStartY = frameHeight
         lastFrameLuma = currLuma
+        lastAlignProfile = currAlignProfile
 
         if let stop = guardrailStop {
             shouldStopReason = stop
@@ -415,14 +450,310 @@ public final class ScrollStitchSession {
         return currentProgress()
     }
 
-    /// Allocates the final stitched canvas once, combining all accumulated strips and the trailing
-    /// sticky footer (if any), with optional post-capture top and bottom trimming.
-    public func composeFinalImage(trimTopPixels: Int = 0, trimBottomPixels: Int = 0) -> PixelBuffer? {
+    /// Zero-copy live capture entry point that performs sticky-band detection and displacement alignment
+    /// directly on a precomputed Luma8 buffer (`luma`), invoking `extractStripRows` ONLY for the newly
+    /// revealed rows of accepted scrolling frames (0 full-frame copies on duplicate or rejected frames).
+    @discardableResult
+    public func appendFrameWithPrecomputedLuma(
+        luma: PixelBuffer,
+        format: PixelFormat = .bgra8,
+        ignoreBottomOut: Bool = true,
+        extractStripRows: (_ startY: Int, _ height: Int) -> PixelBuffer?,
+        extractFullFrame: () -> PixelBuffer?
+    ) -> ScrollStitchProgress {
+        guard !luma.isEmpty else {
+            return currentProgress()
+        }
+        guard shouldStopReason == nil else {
+            return currentProgress()
+        }
+
+        let currLuma = luma.toLuma8()
+        guard !currLuma.isEmpty else {
+            return currentProgress()
+        }
+
+        // First frame initializes session geometry and seeds strip 0 once via `extractFullFrame`.
+        if frameCount == 0 {
+            guard let rawInitial = extractFullFrame(),
+                  !rawInitial.isEmpty,
+                  rawInitial.width == currLuma.width,
+                  rawInitial.height == currLuma.height,
+                  rawInitial.format == format else {
+                return currentProgress()
+            }
+            let normalized = normalizeTightStride(rawInitial)
+            frameWidth = normalized.width
+            frameHeight = normalized.height
+            frameFormat = normalized.format
+            tightRowBytes = frameWidth * frameFormat.bytesPerPixel
+            frameCount = 1
+
+            let initialStrip = StitchedStrip(pixels: normalized, sourceFrameIndex: 0, globalYOffset: 0)
+            strips.append(initialStrip)
+            stitchedBodyHeight = frameHeight
+            stripBytesTotal = initialStrip.byteCount
+            committedActiveBottom = frameHeight
+
+            lastFrame = nil
+            lastFooterStrip = nil
+            lastFooterStartY = frameHeight
+            lastFrameLuma = currLuma
+            lastAlignProfile = nil
+            lastDeltaY = 0
+            lastConfidence = 1.0
+            lowConfidenceWarning = false
+            consecutiveIdenticalFrames = 0
+
+            evaluateInitialFrameGuardrails()
+            return currentProgress()
+        }
+
+        // Ignore dimension or pixel format mismatches without crashing or corrupting accumulated strips.
+        guard currLuma.width == frameWidth,
+              currLuma.height == frameHeight,
+              format == frameFormat,
+              let previousLuma = lastFrameLuma else {
+            return currentProgress()
+        }
+
+        let currentFrameIndex = frameCount
+
+        // Step 1: Detect sticky bands and check frame identity directly on Luma8 (monotonic shrinking).
+        let candidateBands: StickyBands
+        let detectorSawIdentical: Bool
+        if config.excludeStickyHeadersAndFooters {
+            let analysis = stickyDetector.analyze(
+                previous: previousLuma,
+                current: currLuma,
+                priorBands: hasLockedStickyBands ? detectedStickyBands : nil
+            )
+            detectorSawIdentical = analysis.isIdenticalFrame
+            if analysis.isIdenticalFrame {
+                candidateBands = detectedStickyBands
+            } else if hasLockedStickyBands {
+                candidateBands = StickyBands(
+                    topHeight: min(lockedStickyTop, analysis.bands.topHeight),
+                    bottomHeight: min(lockedStickyBottom, analysis.bands.bottomHeight),
+                    rightScrollbarWidth: min(lockedRightScrollbarWidth, analysis.bands.rightScrollbarWidth)
+                )
+            } else {
+                candidateBands = analysis.bands
+            }
+        } else {
+            detectorSawIdentical = false
+            candidateBands = .zero
+        }
+
+        // Step 2: Identical frame short-circuit (0 calls to `extractStripRows`).
+        if detectorSawIdentical {
+            return recordIdenticalFrame(ignoreBottomOut: ignoreBottomOut)
+        }
+
+        // Step 3: Estimate vertical displacement using temporal motion prior & cached row profile.
+        let (alignment, currAlignProfile) = aligner.align(
+            previous: previousLuma,
+            current: currLuma,
+            stickyBands: candidateBands,
+            predictedDeltaY: lastDeltaY > 0 ? lastDeltaY : nil,
+            cachedPreviousProfile: lastAlignProfile
+        )
+
+        if alignment.isIdenticalFrame {
+            return recordIdenticalFrame(ignoreBottomOut: ignoreBottomOut)
+        }
+
+        // Step 4: Low-confidence guard — refuse unsafe blind stitching (0 calls to `extractStripRows`).
+        guard alignment.deltaY > 0 && alignment.confidence >= aligner.minConfidence else {
+            frameCount += 1
+            lastDeltaY = 0
+            lastConfidence = alignment.confidence
+            lowConfidenceWarning = true
+            checkFrameCountGuardrail()
+            return currentProgress()
+        }
+
+        // Step 5: Evaluate height and memory guardrails before extracting any color rows.
+        let effectiveStickyTop = config.excludeStickyHeadersAndFooters ? candidateBands.topHeight : 0
+        let effectiveStickyBottom = config.excludeStickyHeadersAndFooters ? candidateBands.bottomHeight : 0
+        let effectiveScrollbar = config.excludeStickyHeadersAndFooters ? candidateBands.rightScrollbarWidth : 0
+        let newActiveBottom = frameHeight - effectiveStickyBottom
+        let deltaY = alignment.deltaY
+
+        let currentTotalHeight = stitchedBodyHeight + trailingFooterHeight
+        let maxHeight = max(1, config.maxHeightPixels)
+        let maxMemory = max(tightRowBytes, config.maxMemoryBytes)
+        let projectedFooterWorkingBytes = effectiveStickyBottom * tightRowBytes
+        let projectedWorkingBytes = projectedFooterWorkingBytes + currLuma.byteCount
+
+        let initialTrimRows = (strips.count == 1 && newActiveBottom < committedActiveBottom)
+            ? (committedActiveBottom - newActiveBottom)
+            : 0
+        let backfillRows = (newActiveBottom > committedActiveBottom)
+            ? (newActiveBottom - committedActiveBottom)
+            : 0
+
+        if backfillRows > 0 {
+            let availableBeforeBackfill = max(0, maxMemory - (stripBytesTotal + projectedWorkingBytes))
+            let availableBackfillRows = tightRowBytes > 0 ? (availableBeforeBackfill / tightRowBytes) : 0
+            if availableBackfillRows < backfillRows {
+                frameCount += 1
+                lastDeltaY = 0
+                shouldStopReason = .maxMemoryReached
+                return currentProgress()
+            }
+        }
+
+        let projectedBaseStripBytes = stripBytesTotal
+            - (initialTrimRows * tightRowBytes)
+            + (backfillRows * tightRowBytes)
+        let projectedBaseBytes = projectedBaseStripBytes + projectedWorkingBytes
+
+        let remainingHeightRows = max(0, maxHeight - currentTotalHeight)
+        let remainingMemoryBytes = max(0, maxMemory - projectedBaseBytes)
+        let remainingMemoryRows = tightRowBytes > 0 ? (remainingMemoryBytes / tightRowBytes) : 0
+
+        let projectedHeight = currentTotalHeight + deltaY
+        let projectedBytes = projectedBaseBytes + (deltaY * tightRowBytes)
+        let hitsHeightLimit = projectedHeight >= maxHeight
+        let hitsMemoryLimit = projectedBytes >= maxMemory
+
+        let allowedNewRows = min(deltaY, min(remainingHeightRows, remainingMemoryRows))
+
+        var guardrailStop: ScrollStitchStopReason?
+        if hitsHeightLimit && (!hitsMemoryLimit || remainingHeightRows <= remainingMemoryRows) {
+            guardrailStop = .maxHeightReached
+        } else if hitsMemoryLimit {
+            guardrailStop = .maxMemoryReached
+        }
+
+        guard allowedNewRows > 0 else {
+            frameCount += 1
+            lastDeltaY = 0
+            shouldStopReason = guardrailStop ?? (frameCount >= config.maxFrames ? .maxFramesReached : nil)
+            return currentProgress()
+        }
+
+        // Step 6: Extract ONLY the newly revealed active strip rows (and compact footer rows if sticky bottom > 0)
+        // before mutating session state so a transient extraction failure leaves the session uncorrupted.
+        let sliceStartY = max(0, newActiveBottom - deltaY)
+        let clampedSliceHeight = min(allowedNewRows, max(0, newActiveBottom - sliceStartY))
+
+        var extractedNewSlice: PixelBuffer?
+        if clampedSliceHeight > 0 {
+            guard let rawSlice = extractStripRows(sliceStartY, clampedSliceHeight),
+                  rawSlice.width == frameWidth,
+                  rawSlice.height == clampedSliceHeight,
+                  rawSlice.format == frameFormat else {
+                return currentProgress()
+            }
+            extractedNewSlice = normalizeTightStride(rawSlice)
+        }
+
+        var extractedFooter: PixelBuffer?
+        if effectiveStickyBottom > 0 {
+            guard let rawFooter = extractStripRows(newActiveBottom, effectiveStickyBottom),
+                  rawFooter.width == frameWidth,
+                  rawFooter.height == effectiveStickyBottom,
+                  rawFooter.format == frameFormat else {
+                return currentProgress()
+            }
+            extractedFooter = normalizeTightStride(rawFooter)
+        }
+
+        // Step 7: Commit accepted frame, refined sticky bands, and compact working buffers.
+        frameCount += 1
+        consecutiveIdenticalFrames = 0
+        lowConfidenceWarning = false
+        lastConfidence = alignment.confidence
+
+        lockedStickyTop = effectiveStickyTop
+        lockedStickyBottom = effectiveStickyBottom
+        lockedRightScrollbarWidth = effectiveScrollbar
+        hasLockedStickyBands = true
+
+        if strips.count == 1 && newActiveBottom < committedActiveBottom {
+            let trimmedInitial = strips[0].pixels.cropped(
+                x: 0,
+                y: 0,
+                width: frameWidth,
+                height: newActiveBottom
+            )
+            strips[0] = StitchedStrip(pixels: trimmedInitial, sourceFrameIndex: 0, globalYOffset: 0)
+            stitchedBodyHeight = trimmedInitial.height
+            stripBytesTotal = trimmedInitial.byteCount
+            committedActiveBottom = newActiveBottom
+        } else if newActiveBottom > committedActiveBottom {
+            let backfillHeight = newActiveBottom - committedActiveBottom
+            let backfillSlice: PixelBuffer?
+            if let prevFull = lastFrame {
+                backfillSlice = prevFull.cropped(
+                    x: 0,
+                    y: committedActiveBottom,
+                    width: frameWidth,
+                    height: backfillHeight
+                )
+            } else if let prevFooter = lastFooterStrip {
+                let localStart = committedActiveBottom - lastFooterStartY
+                if localStart >= 0 && localStart + backfillHeight <= prevFooter.height {
+                    backfillSlice = prevFooter.cropped(
+                        x: 0,
+                        y: localStart,
+                        width: frameWidth,
+                        height: backfillHeight
+                    )
+                } else {
+                    backfillSlice = nil
+                }
+            } else {
+                backfillSlice = nil
+            }
+            if let slice = backfillSlice, slice.height == backfillHeight {
+                let backfillStrip = StitchedStrip(
+                    pixels: slice,
+                    sourceFrameIndex: max(0, currentFrameIndex - 1),
+                    globalYOffset: stitchedBodyHeight
+                )
+                strips.append(backfillStrip)
+                stitchedBodyHeight += backfillStrip.height
+                stripBytesTotal += backfillStrip.byteCount
+            }
+            committedActiveBottom = newActiveBottom
+        }
+
+        if let newSlice = extractedNewSlice {
+            let newStrip = StitchedStrip(
+                pixels: newSlice,
+                sourceFrameIndex: currentFrameIndex,
+                globalYOffset: stitchedBodyHeight
+            )
+            strips.append(newStrip)
+            stitchedBodyHeight += newStrip.height
+            stripBytesTotal += newStrip.byteCount
+        }
+
+        lastDeltaY = clampedSliceHeight
+        lastFrame = nil
+        lastFooterStrip = extractedFooter
+        lastFooterStartY = effectiveStickyBottom > 0 ? newActiveBottom : frameHeight
+        lastFrameLuma = currLuma
+        lastAlignProfile = currAlignProfile
+
+        if let stop = guardrailStop {
+            shouldStopReason = stop
+        } else {
+            checkFrameCountGuardrail()
+        }
+
+        return currentProgress()
+    }
+
+    /// Computes the final stitched canvas geometry without allocating pixel memory.
+    public func finalImageLayout(trimTopPixels: Int = 0, trimBottomPixels: Int = 0) -> StitchedImageLayout? {
         guard !strips.isEmpty, frameWidth > 0 else {
             return nil
         }
 
-        let chunks = buildRenderChunks()
         let rawHeight = stitchedBodyHeight + trailingFooterHeight
         guard rawHeight > 0 else {
             return nil
@@ -437,44 +768,96 @@ public final class ScrollStitchSession {
             return nil
         }
 
-        let dstStride = tightRowBytes
-        let totalBytes = dstStride * finalHeight
-        let out = [UInt8](unsafeUninitializedCapacity: totalBytes) { dstBuf, initializedCount in
-            guard let dstBase = dstBuf.baseAddress else { return }
-            let dstRawBase = UnsafeMutableRawPointer(dstBase)
-            for chunk in chunks {
-                let copyStart = max(chunk.globalStartY, startY)
-                let copyEnd = min(chunk.globalEndY, endY)
-                guard copyEnd > copyStart else { continue }
-
-                let rowCount = copyEnd - copyStart
-                let srcRowStart = chunk.srcYOffset + (copyStart - chunk.globalStartY)
-                let dstRowStart = copyStart - startY
-                let srcStride = chunk.buffer.bytesPerRow
-
-                chunk.buffer.bytes.withUnsafeBytes { srcRaw in
-                    guard let srcBase = srcRaw.baseAddress else { return }
-                    if srcStride == dstStride {
-                        let srcPtr = srcBase.advanced(by: srcRowStart * srcStride)
-                        let dstPtr = dstRawBase.advanced(by: dstRowStart * dstStride)
-                        memcpy(dstPtr, srcPtr, rowCount * dstStride)
-                    } else {
-                        for row in 0..<rowCount {
-                            let srcPtr = srcBase.advanced(by: (srcRowStart + row) * srcStride)
-                            let dstPtr = dstRawBase.advanced(by: (dstRowStart + row) * dstStride)
-                            memcpy(dstPtr, srcPtr, dstStride)
-                        }
-                    }
-                }
-            }
-            initializedCount = totalBytes
+        let (totalBytes, overflow) = tightRowBytes.multipliedReportingOverflow(by: finalHeight)
+        guard !overflow, totalBytes > 0 else {
+            return nil
         }
 
-        return PixelBuffer(
+        return StitchedImageLayout(
             width: frameWidth,
             height: finalHeight,
             format: frameFormat,
-            bytesPerRow: dstStride,
+            bytesPerRow: tightRowBytes,
+            totalBytes: totalBytes
+        )
+    }
+
+    /// Composes all accumulated strips and trailing sticky footer directly into a caller-owned
+    /// contiguous destination buffer (`byteCount >= layout.totalBytes`) in a single copy pass.
+    @discardableResult
+    public func composeFinalBytes(
+        into destination: UnsafeMutablePointer<UInt8>,
+        byteCount: Int,
+        trimTopPixels: Int = 0,
+        trimBottomPixels: Int = 0
+    ) -> StitchedImageLayout? {
+        guard let layout = finalImageLayout(trimTopPixels: trimTopPixels, trimBottomPixels: trimBottomPixels),
+              byteCount >= layout.totalBytes else {
+            return nil
+        }
+
+        let chunks = buildRenderChunks()
+        let rawHeight = stitchedBodyHeight + trailingFooterHeight
+        let safeTrimTop = max(0, trimTopPixels)
+        let safeTrimBottom = max(0, trimBottomPixels)
+        let startY = min(rawHeight, safeTrimTop)
+        let endY = max(startY, rawHeight - safeTrimBottom)
+        let dstStride = layout.bytesPerRow
+        let dstRawBase = UnsafeMutableRawPointer(destination)
+
+        for chunk in chunks {
+            let copyStart = max(chunk.globalStartY, startY)
+            let copyEnd = min(chunk.globalEndY, endY)
+            guard copyEnd > copyStart else { continue }
+
+            let rowCount = copyEnd - copyStart
+            let srcRowStart = chunk.srcYOffset + (copyStart - chunk.globalStartY)
+            let dstRowStart = copyStart - startY
+            let srcStride = chunk.buffer.bytesPerRow
+
+            chunk.buffer.bytes.withUnsafeBytes { srcRaw in
+                guard let srcBase = srcRaw.baseAddress else { return }
+                if srcStride == dstStride {
+                    let srcPtr = srcBase.advanced(by: srcRowStart * srcStride)
+                    let dstPtr = dstRawBase.advanced(by: dstRowStart * dstStride)
+                    memcpy(dstPtr, srcPtr, rowCount * dstStride)
+                } else {
+                    for row in 0..<rowCount {
+                        let srcPtr = srcBase.advanced(by: (srcRowStart + row) * srcStride)
+                        let dstPtr = dstRawBase.advanced(by: (dstRowStart + row) * dstStride)
+                        memcpy(dstPtr, srcPtr, dstStride)
+                    }
+                }
+            }
+        }
+
+        return layout
+    }
+
+    /// Allocates the final stitched canvas once, combining all accumulated strips and the trailing
+    /// sticky footer (if any), with optional post-capture top and bottom trimming.
+    public func composeFinalImage(trimTopPixels: Int = 0, trimBottomPixels: Int = 0) -> PixelBuffer? {
+        guard let layout = finalImageLayout(trimTopPixels: trimTopPixels, trimBottomPixels: trimBottomPixels) else {
+            return nil
+        }
+
+        let out = [UInt8](unsafeUninitializedCapacity: layout.totalBytes) { dstBuf, initializedCount in
+            guard let dstBase = dstBuf.baseAddress else { return }
+            if composeFinalBytes(
+                into: dstBase,
+                byteCount: layout.totalBytes,
+                trimTopPixels: trimTopPixels,
+                trimBottomPixels: trimBottomPixels
+            ) != nil {
+                initializedCount = layout.totalBytes
+            }
+        }
+
+        return PixelBuffer(
+            width: layout.width,
+            height: layout.height,
+            format: layout.format,
+            bytesPerRow: layout.bytesPerRow,
             bytes: out
         )
     }
@@ -592,13 +975,27 @@ public final class ScrollStitchSession {
         let globalEndY: Int
     }
 
+    private var trailingFooterChunkSource: (buffer: PixelBuffer, srcYOffset: Int, height: Int)? {
+        let footerH = frameHeight - committedActiveBottom
+        guard footerH > 0 else { return nil }
+        if let tailFrame = lastFrame, tailFrame.height >= frameHeight {
+            return (tailFrame, committedActiveBottom, footerH)
+        }
+        if let footerStrip = lastFooterStrip {
+            let offsetInStrip = committedActiveBottom - lastFooterStartY
+            if offsetInStrip >= 0 && offsetInStrip + footerH <= footerStrip.height {
+                return (footerStrip, offsetInStrip, footerH)
+            }
+        }
+        return nil
+    }
+
     private var trailingFooterHeight: Int {
-        guard lastFrame != nil, frameHeight > committedActiveBottom else { return 0 }
-        return frameHeight - committedActiveBottom
+        trailingFooterChunkSource?.height ?? 0
     }
 
     private var retainedWorkingBytes: Int {
-        (lastFrame?.byteCount ?? 0) + (lastFrameLuma?.byteCount ?? 0)
+        (lastFrame?.byteCount ?? 0) + (lastFooterStrip?.byteCount ?? 0) + (lastFrameLuma?.byteCount ?? 0)
     }
 
     private var retainedTotalBytes: Int {
@@ -624,14 +1021,13 @@ public final class ScrollStitchSession {
             cursorY += h
         }
 
-        let footerH = trailingFooterHeight
-        if footerH > 0, let tailFrame = lastFrame {
+        if let footer = trailingFooterChunkSource {
             chunks.append(
                 RenderChunk(
-                    buffer: tailFrame,
-                    srcYOffset: committedActiveBottom,
+                    buffer: footer.buffer,
+                    srcYOffset: footer.srcYOffset,
                     globalStartY: cursorY,
-                    globalEndY: cursorY + footerH
+                    globalEndY: cursorY + footer.height
                 )
             )
         }
@@ -643,13 +1039,12 @@ public final class ScrollStitchSession {
         var reversedChunks: [RenderChunk] = []
         var cursorEndY = rawHeight
 
-        let footerH = trailingFooterHeight
-        if footerH > 0, let tailFrame = lastFrame {
-            let startY = cursorEndY - footerH
+        if let footer = trailingFooterChunkSource {
+            let startY = cursorEndY - footer.height
             reversedChunks.append(
                 RenderChunk(
-                    buffer: tailFrame,
-                    srcYOffset: committedActiveBottom,
+                    buffer: footer.buffer,
+                    srcYOffset: footer.srcYOffset,
                     globalStartY: startY,
                     globalEndY: cursorEndY
                 )

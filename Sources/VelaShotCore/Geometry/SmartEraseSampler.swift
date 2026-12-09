@@ -167,7 +167,8 @@ public enum SmartEraseSampler {
                                         let rowBase = outBase.advanced(by: py * stride)
 
                                         switch format {
-                                        case .rgba8:
+                                        case .rgba8, .bgra8:
+                                            let isBGRA = (format == .bgra8)
                                             var col = 0
                                             var dstOff = x0 * 4
                                             while col < rectW {
@@ -212,10 +213,21 @@ public enum SmartEraseSampler {
 
                                                 if wSum > 0 {
                                                     let invW = 1.0 / wSum
-                                                    rowBase[dstOff] = UInt8(clamping: Int((wr * invW).rounded()))
-                                                    rowBase[dstOff + 1] = UInt8(clamping: Int((wg * invW).rounded()))
-                                                    rowBase[dstOff + 2] = UInt8(clamping: Int((wb * invW).rounded()))
-                                                    rowBase[dstOff + 3] = UInt8(clamping: Int((wa * invW).rounded()))
+                                                    let outR = UInt8(clamping: Int((wr * invW).rounded()))
+                                                    let outG = UInt8(clamping: Int((wg * invW).rounded()))
+                                                    let outB = UInt8(clamping: Int((wb * invW).rounded()))
+                                                    let outA = UInt8(clamping: Int((wa * invW).rounded()))
+                                                    if isBGRA {
+                                                        rowBase[dstOff] = outB
+                                                        rowBase[dstOff + 1] = outG
+                                                        rowBase[dstOff + 2] = outR
+                                                        rowBase[dstOff + 3] = outA
+                                                    } else {
+                                                        rowBase[dstOff] = outR
+                                                        rowBase[dstOff + 1] = outG
+                                                        rowBase[dstOff + 2] = outB
+                                                        rowBase[dstOff + 3] = outA
+                                                    }
                                                 }
                                                 col += 1
                                                 dstOff += 4

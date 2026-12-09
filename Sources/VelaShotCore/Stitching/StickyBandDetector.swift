@@ -87,6 +87,19 @@ public struct StickyBandDetector: Equatable, Sendable {
 
     /// Compares two same-size frames and returns detected sticky bands alongside identical-frame status.
     public func analyze(previous: PixelBuffer, current: PixelBuffer) -> StickyBandAnalysis {
+        analyze(previous: previous, current: current, priorBands: nil)
+    }
+
+    /// Compares two same-size frames and returns detected sticky bands alongside identical-frame status.
+    ///
+    /// When `priorBands` is supplied (monotonic shrinking mode for subsequent scrolling frames), performs
+    /// a fast SIMD16 sampled identical-frame check and only scans rows/columns within `priorBands`,
+    /// terminating immediately at the first non-stationary row or column.
+    public func analyze(
+        previous: PixelBuffer,
+        current: PixelBuffer,
+        priorBands: StickyBands?
+    ) -> StickyBandAnalysis {
         guard !previous.isEmpty,
               !current.isEmpty,
               previous.width == current.width,
@@ -100,52 +113,172 @@ public struct StickyBandDetector: Equatable, Sendable {
         let currLuma = current.toLuma8()
         let prevStride = prevLuma.bytesPerRow
         let currStride = currLuma.bytesPerRow
+        let requiredPrevBytes = (height - 1) * prevStride + width
+        let requiredCurrBytes = (height - 1) * currStride + width
 
         return prevLuma.bytes.withUnsafeBufferPointer { prevBuf in
             currLuma.bytes.withUnsafeBufferPointer { currBuf in
                 guard let prevBase = prevBuf.baseAddress,
-                      let currBase = currBuf.baseAddress else {
+                      let currBase = currBuf.baseAddress,
+                      prevBuf.count >= requiredPrevBytes,
+                      currBuf.count >= requiredCurrBytes else {
                     return StickyBandAnalysis(bands: .zero, isIdenticalFrame: false, meanFrameDifference: 255.0)
                 }
 
-                // Pass 1 (fused): Whole-frame identity check + row-by-row stationarity excluding the
-                // potential right-scrollbar margin so a moving thumb cannot break header/footer detection.
-                let maxScrollbar = min(maxScrollbarWidth, Int(Double(width) * maxScrollbarFraction))
-                let rowEvalWidth = (width >= 64 && maxScrollbar > 0) ? (width - maxScrollbar) : width
+                let maxScrollbarCap = min(maxScrollbarWidth, Int(Double(width) * maxScrollbarFraction))
+                let rowEvalWidth = (width >= 64 && maxScrollbarCap > 0) ? (width - maxScrollbarCap) : width
                 let invRowEvalWidth = 1.0 / Double(max(1, rowEvalWidth))
-
-                let pixelNoiseThreshold = 3
+                let pixelNoiseThreshold: UInt8 = 3
                 let minChangedPixelsForRow = max(2, width / 50)
+                let maxTopCap = Int(Double(height) * maxTopFraction)
+                let maxBottomCap = Int(Double(height) * maxBottomFraction)
+
+                if let prior = priorBands {
+                    // Fast path (monotonic shrinking): SIMD16 sampled identical-frame check across full width.
+                    let sampleStepY = max(1, height / 180)
+                    var totalAbsDiff: Int64 = 0
+                    var totalChangedPixels = 0
+                    var changedRowCount = 0
+                    var sampledRowCount = 0
+
+                    var y = 0
+                    while y < height {
+                        let pRow = prevBase.advanced(by: y * prevStride)
+                        let cRow = currBase.advanced(by: y * currStride)
+                        let seg = rowSegmentDiffSIMD16(
+                            prevRow: pRow,
+                            currRow: cRow,
+                            startX: 0,
+                            endX: width,
+                            noiseThreshold: pixelNoiseThreshold
+                        )
+                        totalAbsDiff += Int64(seg.absDiffSum)
+                        totalChangedPixels += seg.changedCount
+                        if seg.changedCount >= minChangedPixelsForRow {
+                            changedRowCount += 1
+                        }
+                        sampledRowCount += 1
+                        y += sampleStepY
+                    }
+
+                    let totalSampledPixels = Double(max(1, width * sampledRowCount))
+                    let meanFrameDiff = Double(totalAbsDiff) / totalSampledPixels
+                    let changedPixelRatio = Double(totalChangedPixels) / totalSampledPixels
+                    let changedRowRatio = Double(changedRowCount) / Double(max(1, sampledRowCount))
+
+                    let isLocalizedBlinkOnly = changedPixelRatio <= 0.008
+                        && changedRowRatio <= 0.08
+                        && meanFrameDiff <= 2.5
+
+                    if meanFrameDiff <= identicalFrameDiffThreshold || isLocalizedBlinkOnly {
+                        return StickyBandAnalysis(
+                            bands: .zero,
+                            isIdenticalFrame: true,
+                            meanFrameDifference: meanFrameDiff
+                        )
+                    }
+
+                    // Only verify rows inside `prior`, stopping at the very first non-stationary row.
+                    let maxTop = min(maxTopCap, prior.topHeight)
+                    var topHeight = 0
+                    while topHeight < maxTop {
+                        let pRow = prevBase.advanced(by: topHeight * prevStride)
+                        let cRow = currBase.advanced(by: topHeight * currStride)
+                        let evalSum = rowAbsDiffSumSIMD16(
+                            prevRow: pRow,
+                            currRow: cRow,
+                            startX: 0,
+                            endX: rowEvalWidth
+                        )
+                        if Double(evalSum) * invRowEvalWidth <= rowDiffThreshold {
+                            topHeight += 1
+                        } else {
+                            break
+                        }
+                    }
+
+                    let maxBottom = min(maxBottomCap, prior.bottomHeight)
+                    var bottomHeight = 0
+                    while bottomHeight < maxBottom {
+                        let rowY = height - 1 - bottomHeight
+                        let pRow = prevBase.advanced(by: rowY * prevStride)
+                        let cRow = currBase.advanced(by: rowY * currStride)
+                        let evalSum = rowAbsDiffSumSIMD16(
+                            prevRow: pRow,
+                            currRow: cRow,
+                            startX: 0,
+                            endX: rowEvalWidth
+                        )
+                        if Double(evalSum) * invRowEvalWidth <= rowDiffThreshold {
+                            bottomHeight += 1
+                        } else {
+                            break
+                        }
+                    }
+
+                    clampStickyVerticalBands(
+                        topHeight: &topHeight,
+                        bottomHeight: &bottomHeight,
+                        frameHeight: height
+                    )
+
+                    let scrollbarLimit = min(maxScrollbarCap, prior.rightScrollbarWidth)
+                    let rightScrollbarWidth = detectRightScrollbarWidth(
+                        prevBase: prevBase,
+                        prevStride: prevStride,
+                        currBase: currBase,
+                        currStride: currStride,
+                        width: width,
+                        activeTop: topHeight,
+                        activeBottom: height - bottomHeight,
+                        maxScrollbar: scrollbarLimit
+                    )
+
+                    return StickyBandAnalysis(
+                        bands: StickyBands(
+                            topHeight: topHeight,
+                            bottomHeight: bottomHeight,
+                            rightScrollbarWidth: rightScrollbarWidth
+                        ),
+                        isIdenticalFrame: false,
+                        meanFrameDifference: meanFrameDiff
+                    )
+                }
+
+                // Full pass (priorBands == nil): Fused SIMD16 whole-frame identity check + per-row stationarity
+                // excluding the potential right-scrollbar margin so a moving thumb cannot break header/footer detection.
                 var totalAbsDiff: Int64 = 0
                 var totalChangedPixels = 0
                 var changedRowCount = 0
                 var rowDiffs = [Double](repeating: 0.0, count: height)
 
                 for y in 0..<height {
-                    let pRow = y * prevStride
-                    let cRow = y * currStride
-                    var evalSum = 0
-                    var rowChanged = 0
-                    var x = 0
-                    while x < rowEvalWidth {
-                        let diff = abs(Int(prevBase[pRow + x]) - Int(currBase[cRow + x]))
-                        evalSum += diff
-                        if diff > pixelNoiseThreshold {
-                            rowChanged += 1
-                        }
-                        x += 1
+                    let pRow = prevBase.advanced(by: y * prevStride)
+                    let cRow = currBase.advanced(by: y * currStride)
+
+                    let evalSeg = rowSegmentDiffSIMD16(
+                        prevRow: pRow,
+                        currRow: cRow,
+                        startX: 0,
+                        endX: rowEvalWidth,
+                        noiseThreshold: pixelNoiseThreshold
+                    )
+                    let tailSeg: (absDiffSum: Int, changedCount: Int)
+                    if rowEvalWidth < width {
+                        tailSeg = rowSegmentDiffSIMD16(
+                            prevRow: pRow,
+                            currRow: cRow,
+                            startX: rowEvalWidth,
+                            endX: width,
+                            noiseThreshold: pixelNoiseThreshold
+                        )
+                    } else {
+                        tailSeg = (0, 0)
                     }
-                    var tailSum = 0
-                    while x < width {
-                        let diff = abs(Int(prevBase[pRow + x]) - Int(currBase[cRow + x]))
-                        tailSum += diff
-                        if diff > pixelNoiseThreshold {
-                            rowChanged += 1
-                        }
-                        x += 1
-                    }
-                    rowDiffs[y] = Double(evalSum) * invRowEvalWidth
-                    totalAbsDiff += Int64(evalSum + tailSum)
+
+                    rowDiffs[y] = Double(evalSeg.absDiffSum) * invRowEvalWidth
+                    totalAbsDiff += Int64(evalSeg.absDiffSum + tailSeg.absDiffSum)
+                    let rowChanged = evalSeg.changedCount + tailSeg.changedCount
                     totalChangedPixels += rowChanged
                     if rowChanged >= minChangedPixelsForRow {
                         changedRowCount += 1
@@ -169,59 +302,32 @@ public struct StickyBandDetector: Equatable, Sendable {
                     )
                 }
 
-                let maxTop = Int(Double(height) * maxTopFraction)
-                let maxBottom = Int(Double(height) * maxBottomFraction)
-
                 var topHeight = 0
-                while topHeight < maxTop && rowDiffs[topHeight] <= rowDiffThreshold {
+                while topHeight < maxTopCap && rowDiffs[topHeight] <= rowDiffThreshold {
                     topHeight += 1
                 }
 
                 var bottomHeight = 0
-                while bottomHeight < maxBottom && rowDiffs[height - 1 - bottomHeight] <= rowDiffThreshold {
+                while bottomHeight < maxBottomCap && rowDiffs[height - 1 - bottomHeight] <= rowDiffThreshold {
                     bottomHeight += 1
                 }
 
-                // Guarantee sufficient active vertical height remains for alignment.
-                let minActiveHeight = min(height, max(16, height / 3))
-                let maxCombined = max(0, height - minActiveHeight)
-                if topHeight + bottomHeight > maxCombined {
-                    let excess = (topHeight + bottomHeight) - maxCombined
-                    let reduceTop = min(topHeight, excess / 2)
-                    topHeight -= reduceTop
-                    let rem1 = excess - reduceTop
-                    let reduceBottom = min(bottomHeight, rem1)
-                    bottomHeight -= reduceBottom
-                    let rem2 = rem1 - reduceBottom
-                    if rem2 > 0 {
-                        topHeight = max(0, topHeight - rem2)
-                    }
-                }
+                clampStickyVerticalBands(
+                    topHeight: &topHeight,
+                    bottomHeight: &bottomHeight,
+                    frameHeight: height
+                )
 
-                let activeTop = topHeight
-                let activeBottom = height - bottomHeight
-                let activeHeight = activeBottom - activeTop
-
-                // Pass 3: Column-by-column stationary right scrollbar detection across the active vertical region.
-                var rightScrollbarWidth = 0
-                if activeHeight > 0 && maxScrollbar > 0 {
-                    let invActiveHeight = 1.0 / Double(activeHeight)
-                    var colOffset = 0
-                    while colOffset < maxScrollbar {
-                        let x = width - 1 - colOffset
-                        var sum = 0
-                        for y in activeTop..<activeBottom {
-                            sum += abs(Int(prevBase[y * prevStride + x]) - Int(currBase[y * currStride + x]))
-                        }
-                        let colMeanDiff = Double(sum) * invActiveHeight
-                        if colMeanDiff <= colDiffThreshold {
-                            rightScrollbarWidth += 1
-                            colOffset += 1
-                        } else {
-                            break
-                        }
-                    }
-                }
+                let rightScrollbarWidth = detectRightScrollbarWidth(
+                    prevBase: prevBase,
+                    prevStride: prevStride,
+                    currBase: currBase,
+                    currStride: currStride,
+                    width: width,
+                    activeTop: topHeight,
+                    activeBottom: height - bottomHeight,
+                    maxScrollbar: maxScrollbarCap
+                )
 
                 let bands = StickyBands(
                     topHeight: topHeight,
@@ -235,5 +341,143 @@ public struct StickyBandDetector: Equatable, Sendable {
                 )
             }
         }
+    }
+
+    // MARK: - Private SIMD16 & Band Helpers
+
+    @inline(__always)
+    private func rowSegmentDiffSIMD16(
+        prevRow: UnsafePointer<UInt8>,
+        currRow: UnsafePointer<UInt8>,
+        startX: Int,
+        endX: Int,
+        noiseThreshold: UInt8
+    ) -> (absDiffSum: Int, changedCount: Int) {
+        let prevRaw = UnsafeRawPointer(prevRow)
+        let currRaw = UnsafeRawPointer(currRow)
+        let thresholdVec = SIMD16<UInt8>(repeating: noiseThreshold)
+        let onesVec = SIMD16<UInt8>(repeating: 1)
+        let zeroVec = SIMD16<UInt8>.zero
+
+        var totalSum = 0
+        var totalChanged = 0
+        var x = startX
+
+        while x + 16 <= endX {
+            var chunkSum16 = SIMD16<UInt16>.zero
+            var chunkChanged8 = SIMD16<UInt8>.zero
+            var iters = 0
+            // 200 iterations keeps per-lane UInt16 sum <= 51,000 (< 65,535) and UInt8 count <= 200 (< 255).
+            while x + 16 <= endX && iters < 200 {
+                let pv = prevRaw.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                let cv = currRaw.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                let diff = pointwiseMax(pv, cv) &- pointwiseMin(pv, cv)
+                chunkSum16 &+= SIMD16<UInt16>(truncatingIfNeeded: diff)
+                let mask = diff .> thresholdVec
+                chunkChanged8 &+= zeroVec.replacing(with: onesVec, where: mask)
+                x += 16
+                iters += 1
+            }
+            totalSum += Int(SIMD16<UInt32>(truncatingIfNeeded: chunkSum16).wrappedSum())
+            totalChanged += Int(SIMD16<UInt32>(truncatingIfNeeded: chunkChanged8).wrappedSum())
+        }
+
+        let threshInt = Int(noiseThreshold)
+        while x < endX {
+            let diff = abs(Int(prevRow[x]) - Int(currRow[x]))
+            totalSum += diff
+            if diff > threshInt {
+                totalChanged += 1
+            }
+            x += 1
+        }
+        return (totalSum, totalChanged)
+    }
+
+    @inline(__always)
+    private func rowAbsDiffSumSIMD16(
+        prevRow: UnsafePointer<UInt8>,
+        currRow: UnsafePointer<UInt8>,
+        startX: Int,
+        endX: Int
+    ) -> Int {
+        let prevRaw = UnsafeRawPointer(prevRow)
+        let currRaw = UnsafeRawPointer(currRow)
+        var totalSum = 0
+        var x = startX
+
+        while x + 16 <= endX {
+            var chunkSum16 = SIMD16<UInt16>.zero
+            var iters = 0
+            while x + 16 <= endX && iters < 200 {
+                let pv = prevRaw.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                let cv = currRaw.loadUnaligned(fromByteOffset: x, as: SIMD16<UInt8>.self)
+                let diff = pointwiseMax(pv, cv) &- pointwiseMin(pv, cv)
+                chunkSum16 &+= SIMD16<UInt16>(truncatingIfNeeded: diff)
+                x += 16
+                iters += 1
+            }
+            totalSum += Int(SIMD16<UInt32>(truncatingIfNeeded: chunkSum16).wrappedSum())
+        }
+
+        while x < endX {
+            totalSum += abs(Int(prevRow[x]) - Int(currRow[x]))
+            x += 1
+        }
+        return totalSum
+    }
+
+    private func clampStickyVerticalBands(
+        topHeight: inout Int,
+        bottomHeight: inout Int,
+        frameHeight: Int
+    ) {
+        // Guarantee sufficient active vertical height remains for alignment.
+        let minActiveHeight = min(frameHeight, max(16, frameHeight / 3))
+        let maxCombined = max(0, frameHeight - minActiveHeight)
+        if topHeight + bottomHeight > maxCombined {
+            let excess = (topHeight + bottomHeight) - maxCombined
+            let reduceTop = min(topHeight, excess / 2)
+            topHeight -= reduceTop
+            let rem1 = excess - reduceTop
+            let reduceBottom = min(bottomHeight, rem1)
+            bottomHeight -= reduceBottom
+            let rem2 = rem1 - reduceBottom
+            if rem2 > 0 {
+                topHeight = max(0, topHeight - rem2)
+            }
+        }
+    }
+
+    private func detectRightScrollbarWidth(
+        prevBase: UnsafePointer<UInt8>,
+        prevStride: Int,
+        currBase: UnsafePointer<UInt8>,
+        currStride: Int,
+        width: Int,
+        activeTop: Int,
+        activeBottom: Int,
+        maxScrollbar: Int
+    ) -> Int {
+        let activeHeight = activeBottom - activeTop
+        guard activeHeight > 0 && maxScrollbar > 0 else { return 0 }
+        let invActiveHeight = 1.0 / Double(activeHeight)
+        var rightScrollbarWidth = 0
+        var colOffset = 0
+        while colOffset < maxScrollbar {
+            let x = width - 1 - colOffset
+            var sum = 0
+            for y in activeTop..<activeBottom {
+                sum += abs(Int(prevBase[y * prevStride + x]) - Int(currBase[y * currStride + x]))
+            }
+            let colMeanDiff = Double(sum) * invActiveHeight
+            if colMeanDiff <= colDiffThreshold {
+                rightScrollbarWidth += 1
+                colOffset += 1
+            } else {
+                break
+            }
+        }
+        return rightScrollbarWidth
     }
 }

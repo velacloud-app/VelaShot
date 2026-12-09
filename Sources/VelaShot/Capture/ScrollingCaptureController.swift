@@ -66,6 +66,7 @@ public final class ScrollingCaptureController {
     private var lastAutoScrollEpoch: UInt64 = 0
     private var awaitingAutoScrollDelta: Bool = false
     private var autoScrollStallSteps: Int = 0
+    private var lastSyntheticScrollTimestamp: TimeInterval = 0
 
     // HUD panels & view model
     private let hudModel = ScrollHUDViewModel()
@@ -151,6 +152,7 @@ public final class ScrollingCaptureController {
         awaitingAutoScrollDelta = false
         autoScrollStallSteps = 0
         autoScrollWarpGraceUntil = 0
+        lastSyntheticScrollTimestamp = 0
 
         let worker = ScrollStitchWorker(config: config)
         stitchWorker = worker
@@ -391,7 +393,7 @@ public final class ScrollingCaptureController {
             streamConfig.showsCursor = false
             streamConfig.captureResolution = .best
             streamConfig.queueDepth = 3
-            streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+            streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: 60)
 
             let bridge = ScrollStreamOutputBridge(
                 onSampleBuffer: { [weak self, weak worker] sampleBuffer in
@@ -492,6 +494,20 @@ public final class ScrollingCaptureController {
                 languageOverride: activeLanguageOverride
             )
             borderView?.updateState(.autoScrolling)
+
+            // Visual closed-loop adaptive auto-scroll: once a scroll step visually commits (`lastDeltaY > 0`),
+            // reset stall tracking and schedule the next step after a short adaptive settle window while
+            // preserving `activeConfig.autoScrollIntervalMs` as the slow-page / stall watchdog floor.
+            if didAdvance && progress.lastDeltaY > 0 {
+                autoScrollStallSteps = 0
+                lastAutoScrollEpoch = visualEpoch
+                if awaitingAutoScrollDelta {
+                    awaitingAutoScrollDelta = false
+                    let elapsed = max(0.0, ProcessInfo.processInfo.systemUptime - lastSyntheticScrollTimestamp)
+                    let remaining = max(0.025, adaptiveAutoScrollSettleDelay - elapsed)
+                    scheduleNextAutoScrollTick(after: remaining)
+                }
+            }
         } else if didAdvance || hudModel.status == .lowConfidence {
             hudModel.status = .manualReady
             if !hudModel.showNoAccessibilityHint {
@@ -579,20 +595,37 @@ public final class ScrollingCaptureController {
         lastAutoScrollEpoch = latestVisualProgressEpoch
         awaitingAutoScrollDelta = false
         autoScrollStallSteps = 0
+        lastSyntheticScrollTimestamp = 0
 
         installAutoScrollMouseMonitors()
 
-        let interval = max(0.06, Double(activeConfig.autoScrollIntervalMs) / 1000.0)
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        // Trigger the first scroll step immediately for crisp responsiveness;
+        // `performAutoScrollTick()` arms the single adaptive/watchdog timer cleanly.
+        performAutoScrollTick()
+    }
+
+    private var configuredAutoScrollInterval: TimeInterval {
+        max(0.06, Double(activeConfig.autoScrollIntervalMs) / 1000.0)
+    }
+
+    private var adaptiveAutoScrollSettleDelay: TimeInterval {
+        let configured = configuredAutoScrollInterval
+        return min(configured, max(0.055, configured * 0.5))
+    }
+
+    private func scheduleNextAutoScrollTick(after delay: TimeInterval) {
+        autoScrollTimer?.invalidate()
+        autoScrollTimer = nil
+        guard isActive, isAutoScrolling, !isFinishing else { return }
+
+        let safeDelay = max(0.015, delay)
+        let timer = Timer(timeInterval: safeDelay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.performAutoScrollTick()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         autoScrollTimer = timer
-
-        // Trigger the first scroll step immediately for crisp responsiveness.
-        performAutoScrollTick()
     }
 
     private func pauseAutoScroll(userInitiated: Bool) {
@@ -617,6 +650,7 @@ public final class ScrollingCaptureController {
         awaitingAutoScrollDelta = false
         autoScrollStallSteps = 0
         autoScrollWarpGraceUntil = 0
+        lastSyntheticScrollTimestamp = 0
     }
 
     private func performAutoScrollTick() {
@@ -636,10 +670,14 @@ public final class ScrollingCaptureController {
                 autoScrollStallSteps = 0
                 lastAutoScrollEpoch = latestVisualProgressEpoch
             }
+        } else {
+            lastAutoScrollEpoch = latestVisualProgressEpoch
         }
 
         postSyntheticScrollStep(pixels: activeConfig.autoScrollStepPixels)
         awaitingAutoScrollDelta = true
+        lastSyntheticScrollTimestamp = ProcessInfo.processInfo.systemUptime
+        scheduleNextAutoScrollTick(after: configuredAutoScrollInterval)
     }
 
     private func postSyntheticScrollStep(pixels: Int) {
@@ -1186,7 +1224,18 @@ private final class ScrollStitchWorker: @unchecked Sendable {
     private let session: ScrollStitchSession
     private let dispatchLock = OSAllocatedUnfairLock(initialState: DispatchState())
 
-    private var lastProcessedTimestamp: TimeInterval = 0
+    // Ping-pong Luma8 scratch buffers prevent per-frame heap allocations & CoW copies while
+    // `session` retains the previous frame's Luma8 backing buffer.
+    private var lumaScratchA: [UInt8] = []
+    private var lumaScratchB: [UInt8] = []
+    private var useScratchA: Bool = true
+
+    // Sub-microsecond 16x16 direct BGRA probe filter for stationary 60fps frames.
+    private var lastProbeSamples: [UInt32] = []
+    private var probeWidth: Int = 0
+    private var probeHeight: Int = 0
+    private var consecutiveProbeSkips: Int = 0
+
     private var lastThumbnailTimestamp: TimeInterval = 0
     private var hasEmittedFirstFrame: Bool = false
     private var lastReportedLowConfidence: Bool = false
@@ -1218,31 +1267,68 @@ private final class ScrollStitchWorker: @unchecked Sendable {
             return
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        if hasEmittedFirstFrame && (now - lastProcessedTimestamp) < 0.045 {
+        // L0 direct BGRA probe filter: skips stationary 60fps duplicate frames in ~1us with 0 allocations.
+        // Every 30th consecutive duplicate (or while recovering from low confidence) runs a full Luma verification pass.
+        if hasEmittedFirstFrame && !lastReportedLowConfidence && consecutiveProbeSkips < 29 {
+            if PixelBufferBridge.isLikelyIdentical(
+                cvPixelBuffer: cvPixelBuffer,
+                previousProbes: lastProbeSamples,
+                expectedWidth: probeWidth,
+                expectedHeight: probeHeight
+            ) {
+                consecutiveProbeSkips += 1
+                return
+            }
+        }
+        consecutiveProbeSkips = 0
+
+        let lumaBuffer: PixelBuffer?
+        if useScratchA {
+            lumaBuffer = PixelBufferBridge.makeLuma8Buffer(from: cvPixelBuffer, into: &lumaScratchA)
+        } else {
+            lumaBuffer = PixelBufferBridge.makeLuma8Buffer(from: cvPixelBuffer, into: &lumaScratchB)
+        }
+        guard let luma = lumaBuffer else {
             return
         }
 
-        guard let pixelBuffer = PixelBufferBridge.makePixelBuffer(from: cvPixelBuffer) else {
-            return
-        }
-
-        lastProcessedTimestamp = now
-        // Always pass `ignoreBottomOut: true` so raw 20fps stream duplicates never prematurely trip
+        // Always pass `ignoreBottomOut: true` so raw 60fps stream duplicates never prematurely trip
         // `.bottomReached` — `performAutoScrollTick()`'s stall step counter is the sole authoritative
         // bottom-out detector during live auto-scroll.
-        let progress = session.appendFrame(pixelBuffer, ignoreBottomOut: true)
+        let progress = session.appendFrameWithPrecomputedLuma(
+            luma: luma,
+            format: .bgra8,
+            ignoreBottomOut: true,
+            extractStripRows: { startY, height in
+                PixelBufferBridge.extractBGRARows(from: cvPixelBuffer, startY: startY, height: height)
+            },
+            extractFullFrame: {
+                let fullHeight = CVPixelBufferGetHeight(cvPixelBuffer)
+                return PixelBufferBridge.extractBGRARows(from: cvPixelBuffer, startY: 0, height: fullHeight)
+            }
+        )
 
         let isFirstFrame = !hasEmittedFirstFrame && progress.frameCount >= 1
         let didAdvance = progress.lastDeltaY > 0
         let stopTriggered = progress.shouldStopReason != nil
         let lowConfidenceChanged = progress.lowConfidenceWarning != lastReportedLowConfidence
 
-        if isFirstFrame {
-            hasEmittedFirstFrame = true
+        if isFirstFrame || didAdvance {
+            // `session` now retains the current scratch array as `lastFrameLuma`; swap ping-pong slot.
+            useScratchA.toggle()
+            if let dims = PixelBufferBridge.captureProbeSamples(from: cvPixelBuffer, out: &lastProbeSamples) {
+                probeWidth = dims.width
+                probeHeight = dims.height
+            } else {
+                lastProbeSamples.removeAll(keepingCapacity: true)
+                probeWidth = 0
+                probeHeight = 0
+            }
+            consecutiveProbeSkips = 0
             visualProgressEpoch &+= 1
-        } else if didAdvance {
-            visualProgressEpoch &+= 1
+            if isFirstFrame {
+                hasEmittedFirstFrame = true
+            }
         }
 
         // Skip stationary duplicate frames (`lastDeltaY == 0`) after frame 1 unless a guardrail stop
@@ -1252,6 +1338,7 @@ private final class ScrollStitchWorker: @unchecked Sendable {
         }
         lastReportedLowConfidence = progress.lowConfidenceWarning
 
+        let now = ProcessInfo.processInfo.systemUptime
         var thumbnailCG: CGImage?
         let shouldRebuildThumbnail = isFirstFrame
             || stopTriggered
@@ -1313,9 +1400,15 @@ private final class ScrollStitchWorker: @unchecked Sendable {
             state.pending = nil
         }
         _ = session.markUserFinished()
-        let composedBuffer = session.composeFinalImage()
+        let image = PixelBufferBridge.makeOwnedCGImage(from: session)
         session.reset()
-        return composedBuffer.flatMap { PixelBufferBridge.makeCGImage(from: $0) }
+        lumaScratchA.removeAll(keepingCapacity: false)
+        lumaScratchB.removeAll(keepingCapacity: false)
+        lastProbeSamples.removeAll(keepingCapacity: false)
+        probeWidth = 0
+        probeHeight = 0
+        consecutiveProbeSkips = 0
+        return image
     }
 
     func resetAndRelease() {
@@ -1324,6 +1417,12 @@ private final class ScrollStitchWorker: @unchecked Sendable {
             state.pending = nil
         }
         session.reset()
+        lumaScratchA.removeAll(keepingCapacity: false)
+        lumaScratchB.removeAll(keepingCapacity: false)
+        lastProbeSamples.removeAll(keepingCapacity: false)
+        probeWidth = 0
+        probeHeight = 0
+        consecutiveProbeSkips = 0
     }
 }
 

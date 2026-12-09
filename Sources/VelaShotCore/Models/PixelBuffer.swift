@@ -4,12 +4,14 @@ import Foundation
 public enum PixelFormat: String, Codable, Equatable, Hashable, Sendable {
     /// 4 bytes per pixel: R, G, B, A (unpremultiplied or premultiplied 8-bit sRGB).
     case rgba8
+    /// 4 bytes per pixel: B, G, R, A (native macOS CoreVideo / ScreenCaptureKit 8-bit sRGB).
+    case bgra8
     /// 1 byte per pixel: 8-bit luminance (0...255).
     case luma8
 
     public var bytesPerPixel: Int {
         switch self {
-        case .rgba8: return 4
+        case .rgba8, .bgra8: return 4
         case .luma8: return 1
         }
     }
@@ -61,6 +63,22 @@ public struct PixelBuffer: Equatable, Sendable {
         return PixelBuffer(width: w, height: h, format: .rgba8, bytes: data)
     }
 
+    /// Creates a solid-filled BGRA8 buffer (native macOS CoreVideo byte order).
+    public static func solidBGRA(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8, a: UInt8 = 255) -> PixelBuffer {
+        let w = max(0, width)
+        let h = max(0, height)
+        var data = [UInt8](repeating: 0, count: w * h * 4)
+        var i = 0
+        while i < data.count {
+            data[i] = b
+            data[i + 1] = g
+            data[i + 2] = r
+            data[i + 3] = a
+            i += 4
+        }
+        return PixelBuffer(width: w, height: h, format: .bgra8, bytes: data)
+    }
+
     @inline(__always)
     public func rgba(atX x: Int, y: Int) -> RGBA8Color {
         guard x >= 0, x < width, y >= 0, y < height else {
@@ -70,6 +88,9 @@ public struct PixelBuffer: Equatable, Sendable {
         case .rgba8:
             let offset = y * bytesPerRow + x * 4
             return RGBA8Color(r: bytes[offset], g: bytes[offset + 1], b: bytes[offset + 2], a: bytes[offset + 3])
+        case .bgra8:
+            let offset = y * bytesPerRow + x * 4
+            return RGBA8Color(r: bytes[offset + 2], g: bytes[offset + 1], b: bytes[offset], a: bytes[offset + 3])
         case .luma8:
             let l = bytes[y * bytesPerRow + x]
             return RGBA8Color(r: l, g: l, b: l, a: 255)
@@ -88,10 +109,16 @@ public struct PixelBuffer: Equatable, Sendable {
             let g = Int(bytes[offset + 1])
             let b = Int(bytes[offset + 2])
             return UInt8((77 * r + 150 * g + 29 * b) >> 8)
+        case .bgra8:
+            let offset = y * bytesPerRow + x * 4
+            let b = Int(bytes[offset])
+            let g = Int(bytes[offset + 1])
+            let r = Int(bytes[offset + 2])
+            return UInt8((77 * r + 150 * g + 29 * b) >> 8)
         }
     }
 
-    /// Converts RGBA8 buffer to tight Luma8 buffer (returns self if already luma8 with tight stride).
+    /// Converts RGBA8/BGRA8 buffer to tight Luma8 buffer (returns self if already luma8 with tight stride).
     public func toLuma8() -> PixelBuffer {
         if format == .luma8 && bytesPerRow == width && bytes.count >= width * height {
             return self
@@ -109,7 +136,8 @@ public struct PixelBuffer: Equatable, Sendable {
                       srcBuf.count >= requiredSrcBytes else {
                     return
                 }
-                if format == .luma8 {
+                switch format {
+                case .luma8:
                     if bytesPerRow == width {
                         memcpy(dstBase, srcBase, totalPixels)
                     } else {
@@ -121,7 +149,7 @@ public struct PixelBuffer: Equatable, Sendable {
                             )
                         }
                     }
-                } else {
+                case .rgba8:
                     for y in 0..<height {
                         let srcRow = srcBase.advanced(by: y * bytesPerRow)
                         let dstRow = dstBase.advanced(by: y * width)
@@ -131,6 +159,21 @@ public struct PixelBuffer: Equatable, Sendable {
                             let r = Int(srcRow[srcOff])
                             let g = Int(srcRow[srcOff + 1])
                             let b = Int(srcRow[srcOff + 2])
+                            dstRow[x] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
+                            x += 1
+                            srcOff += 4
+                        }
+                    }
+                case .bgra8:
+                    for y in 0..<height {
+                        let srcRow = srcBase.advanced(by: y * bytesPerRow)
+                        let dstRow = dstBase.advanced(by: y * width)
+                        var x = 0
+                        var srcOff = 0
+                        while x < width {
+                            let b = Int(srcRow[srcOff])
+                            let g = Int(srcRow[srcOff + 1])
+                            let r = Int(srcRow[srcOff + 2])
                             dstRow[x] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
                             x += 1
                             srcOff += 4

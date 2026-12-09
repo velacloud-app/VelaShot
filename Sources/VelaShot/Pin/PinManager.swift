@@ -12,11 +12,13 @@ public final class PinManager: ObservableObject {
     private static let clipboardCascadeModulo = 6
     private static let clipboardCascadeStep: CGFloat = 24
     private static let maxClosedPinHistory = 5
+    private static let maxClosedPinMemoryBytes = 64 * 1024 * 1024
 
     private struct ClosedPinSnapshot {
         let baseImage: CGImage
         let metadata: PinItemMetadata
         let frameOrigin: NSPoint
+        let estimatedBytes: Int
     }
 
     // MARK: Published State (Mirrored from PinGroupStore)
@@ -48,6 +50,7 @@ public final class PinManager: ObservableObject {
     private var focusOrder: [UUID] = []
     private var refreshInFlight: Set<UUID> = []
     private var closedPinStack: [ClosedPinSnapshot] = []
+    private var closedPinTotalBytes: Int = 0
     private var clipboardCascadeIndex: Int = 0
 
     // MARK: Initialization
@@ -371,14 +374,24 @@ public final class PinManager: ObservableObject {
         _ = store.removePin(id: id)
         if let controller = controllers.removeValue(forKey: id) {
             let snapshotMeta = existingMeta ?? controller.metadata
-            let snapshot = ClosedPinSnapshot(
-                baseImage: controller.baseImage,
-                metadata: snapshotMeta,
-                frameOrigin: controller.panelFrame.origin
+            let (rawBytes, overflow) = controller.baseImage.bytesPerRow.multipliedReportingOverflow(
+                by: controller.baseImage.height
             )
-            closedPinStack.append(snapshot)
-            if closedPinStack.count > Self.maxClosedPinHistory {
-                closedPinStack.removeFirst(closedPinStack.count - Self.maxClosedPinHistory)
+            let estimatedBytes = (!overflow && rawBytes >= 0) ? rawBytes : Int.max
+            if estimatedBytes <= Self.maxClosedPinMemoryBytes {
+                let snapshot = ClosedPinSnapshot(
+                    baseImage: controller.baseImage,
+                    metadata: snapshotMeta,
+                    frameOrigin: controller.panelFrame.origin,
+                    estimatedBytes: estimatedBytes
+                )
+                closedPinStack.append(snapshot)
+                closedPinTotalBytes += estimatedBytes
+                while !closedPinStack.isEmpty &&
+                    (closedPinStack.count > Self.maxClosedPinHistory || closedPinTotalBytes > Self.maxClosedPinMemoryBytes) {
+                    let evicted = closedPinStack.removeFirst()
+                    closedPinTotalBytes = max(0, closedPinTotalBytes - evicted.estimatedBytes)
+                }
             }
             controller.close()
         }
@@ -388,9 +401,11 @@ public final class PinManager: ObservableObject {
     @discardableResult
     public func reopenLastClosedPin() -> Bool {
         guard let snapshot = closedPinStack.popLast() else {
+            closedPinTotalBytes = 0
             syncPublishedState()
             return false
         }
+        closedPinTotalBytes = max(0, closedPinTotalBytes - snapshot.estimatedBytes)
 
         if let activeSolo = store.soloItemId {
             _ = store.toggleSolo(itemId: activeSolo)
@@ -430,6 +445,7 @@ public final class PinManager: ObservableObject {
         refreshInFlight.removeAll()
         focusOrder.removeAll()
         closedPinStack.removeAll()
+        closedPinTotalBytes = 0
 
         let activeControllers = Array(controllers.values)
         controllers.removeAll()

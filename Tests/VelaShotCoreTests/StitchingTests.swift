@@ -1391,4 +1391,417 @@ final class StitchingTests: XCTestCase {
         XCTAssertLessThanOrEqual(p2.estimatedMemoryBytes, config.maxMemoryBytes)
         XCTAssertNotNil(session.composeFinalImage())
     }
+
+    // MARK: - Native BGRA8, Monotonic Sticky, Temporal/Pyramid Aligner & Zero-Copy Precomputed Luma Tests
+
+    private func convertRGBAToBGRA(_ rgba: PixelBuffer) -> PixelBuffer {
+        precondition(rgba.format == .rgba8)
+        let tightStride = rgba.width * 4
+        var out = [UInt8](repeating: 0, count: tightStride * rgba.height)
+        for y in 0..<rgba.height {
+            let srcRow = y * rgba.bytesPerRow
+            let dstRow = y * tightStride
+            for x in 0..<rgba.width {
+                let sOff = srcRow + x * 4
+                let dOff = dstRow + x * 4
+                out[dOff] = rgba.bytes[sOff + 2]     // B
+                out[dOff + 1] = rgba.bytes[sOff + 1] // G
+                out[dOff + 2] = rgba.bytes[sOff]     // R
+                out[dOff + 3] = rgba.bytes[sOff + 3] // A
+            }
+        }
+        return PixelBuffer(width: rgba.width, height: rgba.height, format: .bgra8, bytesPerRow: tightStride, bytes: out)
+    }
+
+    func testBGRA8PixelBufferOperationsAndStitchEquivalenceToRGBA8() {
+        let width = 300
+        let viewportH = 360
+        let steps = [64, 92, 55, 118]
+        let totalScroll = steps.reduce(0, +)
+        let expectedH = viewportH + totalScroll
+        let docRGBA = makeRichDocument(width: width, height: expectedH + 40, seedOffset: 103)
+        let docBGRA = convertRGBAToBGRA(docRGBA)
+
+        // 1. Verify rgba(atX:y:), luma(atX:y:), and toLuma8() match RGBA8 bit-for-bit.
+        XCTAssertEqual(docBGRA.format, .bgra8)
+        XCTAssertEqual(PixelFormat.bgra8.bytesPerPixel, 4)
+        for y in stride(from: 0, to: 120, by: 7) {
+            for x in stride(from: 0, to: width, by: 11) {
+                XCTAssertEqual(docBGRA.rgba(atX: x, y: y), docRGBA.rgba(atX: x, y: y))
+                XCTAssertEqual(docBGRA.luma(atX: x, y: y), docRGBA.luma(atX: x, y: y))
+            }
+        }
+        XCTAssertEqual(docBGRA.toLuma8(), docRGBA.toLuma8())
+
+        // 2. Verify padded-stride BGRA8, cropped, and downsampled preserve colors accurately.
+        let sampleRGBA = docRGBA.cropped(x: 13, y: 21, width: 80, height: 60)
+        let sampleBGRA = docBGRA.cropped(x: 13, y: 21, width: 80, height: 60)
+        XCTAssertEqual(sampleBGRA.format, .bgra8)
+        XCTAssertEqual(sampleBGRA, convertRGBAToBGRA(sampleRGBA))
+
+        let paddedStride = 80 * 4 + 16
+        var paddedBytes = [UInt8](repeating: 0xAA, count: paddedStride * 60)
+        for row in 0..<60 {
+            let srcOff = row * sampleBGRA.bytesPerRow
+            let dstOff = row * paddedStride
+            for b in 0..<(80 * 4) {
+                paddedBytes[dstOff + b] = sampleBGRA.bytes[srcOff + b]
+            }
+        }
+        let paddedBGRA = PixelBuffer(width: 80, height: 60, format: .bgra8, bytesPerRow: paddedStride, bytes: paddedBytes)
+        XCTAssertEqual(paddedBGRA.toLuma8(), sampleRGBA.toLuma8())
+        XCTAssertEqual(paddedBGRA.cropped(x: 5, y: 4, width: 32, height: 24).toLuma8(), sampleRGBA.cropped(x: 5, y: 4, width: 32, height: 24).toLuma8())
+
+        let downRGBA = sampleRGBA.downsampled(maxWidth: 40)
+        let downBGRA = sampleBGRA.downsampled(maxWidth: 40)
+        XCTAssertEqual(downBGRA.format, .bgra8)
+        XCTAssertEqual(downBGRA, convertRGBAToBGRA(downRGBA))
+
+        let solidBGRA = PixelBuffer.solidBGRA(width: 12, height: 8, r: 240, g: 120, b: 10, a: 255)
+        let expectedSolidLumaInt: Int = (77 * 240 + 150 * 120 + 29 * 10) >> 8
+        let expectedSolidLuma = UInt8(expectedSolidLumaInt)
+        XCTAssertEqual(solidBGRA.rgba(atX: 3, y: 4), RGBA8Color(r: 240, g: 120, b: 10, a: 255))
+        XCTAssertEqual(solidBGRA.luma(atX: 3, y: 4), expectedSolidLuma)
+
+        // 3. Verify ScrollStitchSession produces bit-equivalent output in .bgra8 vs .rgba8.
+        let rgbaSession = ScrollStitchSession()
+        let bgraSession = ScrollStitchSession()
+        var offset = 0
+        rgbaSession.appendFrame(docRGBA.cropped(x: 0, y: 0, width: width, height: viewportH))
+        bgraSession.appendFrame(docBGRA.cropped(x: 0, y: 0, width: width, height: viewportH))
+
+        for step in steps {
+            offset += step
+            let pRGBA = rgbaSession.appendFrame(docRGBA.cropped(x: 0, y: offset, width: width, height: viewportH))
+            let pBGRA = bgraSession.appendFrame(docBGRA.cropped(x: 0, y: offset, width: width, height: viewportH))
+            XCTAssertEqual(pBGRA.lastDeltaY, pRGBA.lastDeltaY)
+            XCTAssertEqual(pBGRA.lastDeltaY, step)
+        }
+
+        guard let stitchedRGBA = rgbaSession.composeFinalImage(),
+              let stitchedBGRA = bgraSession.composeFinalImage() else {
+            return XCTFail("Expected both RGBA8 and BGRA8 stitched images")
+        }
+        XCTAssertEqual(stitchedBGRA.format, .bgra8)
+        XCTAssertEqual(stitchedBGRA, convertRGBAToBGRA(stitchedRGBA))
+
+        // 4. Verify composeFinalBytes matches composeFinalImage byte-for-byte.
+        guard let layout = bgraSession.finalImageLayout() else {
+            return XCTFail("Expected final image layout")
+        }
+        XCTAssertEqual(layout.format, .bgra8)
+        XCTAssertEqual(layout.totalBytes, stitchedBGRA.byteCount)
+        var rawOut = [UInt8](repeating: 0, count: layout.totalBytes)
+        let composedLayout = rawOut.withUnsafeMutableBufferPointer { buf -> StitchedImageLayout? in
+            guard let ptr = buf.baseAddress else { return nil }
+            return bgraSession.composeFinalBytes(into: ptr, byteCount: layout.totalBytes)
+        }
+        XCTAssertEqual(composedLayout, layout)
+        XCTAssertEqual(rawOut, stitchedBGRA.bytes)
+    }
+
+    func testStickyBandDetectorPriorBandsMatchesFullScanAcrossEdgeCases() {
+        let detector = StickyBandDetector()
+
+        // 1. Standard webpage with sticky header, footer, and right scrollbar (exact & over-estimated priors).
+        let body = makeRichDocument(width: 320, height: 1_000, seedOffset: 109)
+        let f0 = makeWebPageFrame(bodyDocument: body, scrollOffsetY: 0, viewportHeight: 400, stickyTop: 60, stickyBottom: 40, scrollbarWidth: 12)
+        let f1 = makeWebPageFrame(bodyDocument: body, scrollOffsetY: 85, viewportHeight: 400, stickyTop: 60, stickyBottom: 40, scrollbarWidth: 12)
+
+        let fullAnalysis = detector.analyze(previous: f0, current: f1)
+        let exactPrior = detector.analyze(previous: f0, current: f1, priorBands: fullAnalysis.bands)
+        XCTAssertFalse(exactPrior.isIdenticalFrame)
+        XCTAssertEqual(exactPrior.bands, fullAnalysis.bands)
+
+        let oversizedPrior = StickyBands(topHeight: 110, bottomHeight: 90, rightScrollbarWidth: 24)
+        let shrunkPrior = detector.analyze(previous: f0, current: f1, priorBands: oversizedPrior)
+        XCTAssertFalse(shrunkPrior.isIdenticalFrame)
+        XCTAssertEqual(shrunkPrior.bands, fullAnalysis.bands)
+
+        // 2. Locked-zero fast path: returns .zero on scrolling frame and isIdenticalFrame on identical/cursor frames.
+        let zeroPriorScroll = detector.analyze(previous: f0, current: f1, priorBands: .zero)
+        XCTAssertFalse(zeroPriorScroll.isIdenticalFrame)
+        XCTAssertEqual(zeroPriorScroll.bands, .zero)
+
+        let zeroPriorIdentical = detector.analyze(previous: f0, current: f0, priorBands: .zero)
+        XCTAssertTrue(zeroPriorIdentical.isIdenticalFrame)
+        XCTAssertEqual(zeroPriorIdentical.bands, .zero)
+
+        let ideDoc = makeIDEDocument(width: 360, height: 600)
+        let ideBase = ideDoc.cropped(x: 0, y: 0, width: 360, height: 396)
+        let ideCursor = overlayBlinkingCursor(on: ideBase)
+        let priorBlink = detector.analyze(previous: ideBase, current: ideCursor, priorBands: .zero)
+        XCTAssertTrue(priorBlink.isIdenticalFrame)
+        XCTAssertEqual(priorBlink.bands, .zero)
+
+        // 3. Moving scrollbar thumb: prior with scrollbarWidth=12 shrinks cleanly while keeping header & footer intact.
+        var moving0 = SyntheticCanvas(width: 320, height: 400)
+        moving0.bytes = makeWebPageFrame(bodyDocument: body, scrollOffsetY: 0, viewportHeight: 400, stickyTop: 60, stickyBottom: 40, scrollbarWidth: 0, includeFloatingBadge: false).bytes
+        moving0.fillRect(x: 308, y: 60, w: 12, h: 300, color: RGBA8Color(hex: 0xE2E8F0))
+        moving0.fillRect(x: 310, y: 68, w: 8, h: 52, color: RGBA8Color(hex: 0x64748B))
+
+        var moving1 = SyntheticCanvas(width: 320, height: 400)
+        moving1.bytes = makeWebPageFrame(bodyDocument: body, scrollOffsetY: 90, viewportHeight: 400, stickyTop: 60, stickyBottom: 40, scrollbarWidth: 0, includeFloatingBadge: false).bytes
+        moving1.fillRect(x: 308, y: 60, w: 12, h: 300, color: RGBA8Color(hex: 0xE2E8F0))
+        moving1.fillRect(x: 310, y: 170, w: 8, h: 52, color: RGBA8Color(hex: 0x64748B))
+
+        let movingFull = detector.analyze(previous: moving0.toPixelBuffer(), current: moving1.toPixelBuffer())
+        let movingPrior = detector.analyze(
+            previous: moving0.toPixelBuffer(),
+            current: moving1.toPixelBuffer(),
+            priorBands: StickyBands(topHeight: 60, bottomHeight: 40, rightScrollbarWidth: 12)
+        )
+        XCTAssertEqual(movingPrior.bands, movingFull.bands)
+        XCTAssertEqual(movingPrior.bands.topHeight, 60)
+        XCTAssertEqual(movingPrior.bands.bottomHeight, 40)
+
+        // 4. Dark noisy table header (±2 frame-to-frame luma jitter).
+        let darkBody = makeIDEDocument(width: 340, height: 700, lineHeight: 22)
+        func makeNoisyDarkFrame(offsetY: Int, seed: Int) -> PixelBuffer {
+            var c = SyntheticCanvas(width: 340, height: 380, fill: RGBA8Color(hex: 0x161B22))
+            c.blit(from: darkBody, srcY: offsetY, dstY: 48, height: 332)
+            c.fillRect(x: 0, y: 0, w: 340, h: 48, color: RGBA8Color(hex: 0x0D1117))
+            c.fillRect(x: 16, y: 16, w: 72, h: 12, color: RGBA8Color(hex: 0x58A6FF))
+            c.fillRect(x: 0, y: 47, w: 340, h: 1, color: RGBA8Color(hex: 0x30363D))
+            for row in 0..<380 {
+                let rowOff = row * 340 * 4
+                for col in 0..<340 {
+                    let jitter = Int(deterministicHash(row * 131 + col * 17 + seed * 997) % 3) - 1
+                    let o = rowOff + col * 4
+                    c.bytes[o] = UInt8(clamping: Int(c.bytes[o]) + jitter)
+                    c.bytes[o + 1] = UInt8(clamping: Int(c.bytes[o + 1]) + jitter)
+                    c.bytes[o + 2] = UInt8(clamping: Int(c.bytes[o + 2]) + jitter)
+                }
+            }
+            return c.toPixelBuffer()
+        }
+        let d0 = makeNoisyDarkFrame(offsetY: 0, seed: 11)
+        let d1 = makeNoisyDarkFrame(offsetY: 72, seed: 12)
+        let darkFull = detector.analyze(previous: d0, current: d1)
+        let darkPrior = detector.analyze(previous: d0, current: d1, priorBands: darkFull.bands)
+        XCTAssertFalse(darkPrior.isIdenticalFrame)
+        XCTAssertEqual(darkPrior.bands, darkFull.bands)
+        XCTAssertGreaterThanOrEqual(darkPrior.bands.topHeight, 46)
+        XCTAssertLessThanOrEqual(darkPrior.bands.topHeight, 50)
+    }
+
+    func testStripAlignerCachedProfileAndTemporalPriorMatchesUncachedAcrossScenarios() {
+        let aligner = StripAligner()
+
+        // 1. Tall viewport (1200px -> exercises 4x vertical pyramid) with steady scroll, ±1px jitter, and abrupt 520px jump.
+        let tallDoc = makeRichDocument(width: 360, height: 2_600, seedOffset: 127)
+        let viewportH = 1_200
+        let offsets = [0, 140, 280, 421, 941, 1_121] // steady 140 -> 140 -> 141 (+1 jitter) -> 520 jump -> 180
+        let expectedDeltas = [140, 140, 141, 520, 180]
+
+        var cachedProfile: StripAligner.FrameProfileCache?
+        var prevDelta: Int?
+        for i in 0..<expectedDeltas.count {
+            let prev = tallDoc.cropped(x: 0, y: offsets[i], width: 360, height: viewportH)
+            let curr = tallDoc.cropped(x: 0, y: offsets[i + 1], width: 360, height: viewportH)
+
+            let uncached = aligner.align(previous: prev, current: curr)
+            let (optimized, nextProfile) = aligner.align(
+                previous: prev,
+                current: curr,
+                stickyBands: .zero,
+                predictedDeltaY: prevDelta,
+                cachedPreviousProfile: cachedProfile
+            )
+
+            XCTAssertEqual(uncached.deltaY, expectedDeltas[i], "Uncached failed at step \(i)")
+            XCTAssertEqual(optimized.deltaY, expectedDeltas[i], "Optimized failed at step \(i)")
+            XCTAssertGreaterThanOrEqual(optimized.confidence, 0.95)
+            prevDelta = optimized.deltaY
+            cachedProfile = nextProfile
+        }
+
+        // 2. IDE blinking cursor with temporal prior + cached profile.
+        let ideDoc = makeIDEDocument(width: 360, height: 900, lineHeight: 22)
+        let ide0 = overlayBlinkingCursor(on: ideDoc.cropped(x: 0, y: 0, width: 360, height: 396))
+        let ide1 = ideDoc.cropped(x: 0, y: 66, width: 360, height: 396)
+        let ide2 = overlayBlinkingCursor(on: ideDoc.cropped(x: 0, y: 132, width: 360, height: 396))
+
+        let (ideRes1, ideProf1) = aligner.align(previous: ide0, current: ide1, predictedDeltaY: nil, cachedPreviousProfile: nil)
+        XCTAssertEqual(ideRes1.deltaY, 66)
+        let (ideRes2, _) = aligner.align(previous: ide1, current: ide2, predictedDeltaY: 66, cachedPreviousProfile: ideProf1)
+        let ideRes2Uncached = aligner.align(previous: ide1, current: ide2)
+        XCTAssertEqual(ideRes2.deltaY, 66)
+        XCTAssertEqual(ideRes2.deltaY, ideRes2Uncached.deltaY)
+        XCTAssertGreaterThanOrEqual(ideRes2.confidence, 0.95)
+
+        // 3. Corner FAB + sticky header/footer/scrollbar with cached profile & temporal prior.
+        let webBody = makeRichDocument(width: 320, height: 1_200, seedOffset: 137)
+        let bands = StickyBands(topHeight: 60, bottomHeight: 40, rightScrollbarWidth: 12)
+        let w0 = makeWebPageFrame(bodyDocument: webBody, scrollOffsetY: 0, viewportHeight: 400, includeFloatingBadge: true)
+        let w1 = makeWebPageFrame(bodyDocument: webBody, scrollOffsetY: 84, viewportHeight: 400, includeFloatingBadge: true)
+        let w2 = makeWebPageFrame(bodyDocument: webBody, scrollOffsetY: 168, viewportHeight: 400, includeFloatingBadge: true)
+
+        let (wRes1, wProf1) = aligner.align(previous: w0, current: w1, stickyBands: bands, predictedDeltaY: nil, cachedPreviousProfile: nil)
+        XCTAssertEqual(wRes1.deltaY, 84)
+        XCTAssertNotNil(wProf1)
+        let (wRes2, _) = aligner.align(previous: w1, current: w2, stickyBands: bands, predictedDeltaY: 84, cachedPreviousProfile: wProf1)
+        let wRes2Uncached = aligner.align(previous: w1, current: w2, stickyBands: bands)
+        XCTAssertEqual(wRes2.deltaY, 84)
+        XCTAssertEqual(wRes2.deltaY, wRes2Uncached.deltaY)
+        XCTAssertGreaterThanOrEqual(wRes2.confidence, 0.90)
+    }
+
+    func testAppendFrameWithPrecomputedLumaMatchesAppendFrameAndSkipsCopiesOnDuplicates() {
+        // Part A: Plain BGRA8 scrolling with duplicate bursts and a glitch frame (0 extractStripRows on duplicates/glitches).
+        let width = 300
+        let viewportH = 360
+        let steps = [72, 72, 108, 49]
+        let totalScroll = steps.reduce(0, +)
+        let docRGBA = makeRichDocument(width: width, height: viewportH + totalScroll + 60, seedOffset: 149)
+        let docBGRA = convertRGBAToBGRA(docRGBA)
+        let glitchBGRA = convertRGBAToBGRA(makeRichDocument(width: width, height: viewportH, seedOffset: 999))
+
+        let baselineSession = ScrollStitchSession()
+        let zeroCopySession = ScrollStitchSession()
+
+        var fullExtractCalls = 0
+        var stripExtractCalls = 0
+        var extractedTotalRows = 0
+
+        func feedZeroCopy(_ frame: PixelBuffer) -> ScrollStitchProgress {
+            let luma = frame.toLuma8()
+            return zeroCopySession.appendFrameWithPrecomputedLuma(
+                luma: luma,
+                format: .bgra8,
+                ignoreBottomOut: true,
+                extractStripRows: { startY, height in
+                    stripExtractCalls += 1
+                    extractedTotalRows += height
+                    return frame.cropped(x: 0, y: startY, width: frame.width, height: height)
+                },
+                extractFullFrame: {
+                    fullExtractCalls += 1
+                    return frame
+                }
+            )
+        }
+
+        let f0 = docBGRA.cropped(x: 0, y: 0, width: width, height: viewportH)
+        baselineSession.appendFrame(f0, ignoreBottomOut: true)
+        let p0 = feedZeroCopy(f0)
+        XCTAssertEqual(p0.frameCount, 1)
+        XCTAssertEqual(fullExtractCalls, 1)
+        XCTAssertEqual(stripExtractCalls, 0)
+
+        var offset = 0
+        for (idx, step) in steps.enumerated() {
+            // Inject 3 stationary duplicates before each scroll — must invoke extractStripRows ZERO times!
+            let dupFrame = docBGRA.cropped(x: 0, y: offset, width: width, height: viewportH)
+            let callsBeforeDups = stripExtractCalls
+            for _ in 0..<3 {
+                baselineSession.appendFrame(dupFrame, ignoreBottomOut: true)
+                let pDup = feedZeroCopy(dupFrame)
+                XCTAssertEqual(pDup.lastDeltaY, 0)
+            }
+            XCTAssertEqual(stripExtractCalls, callsBeforeDups, "Duplicate frames must never call extractStripRows")
+
+            // Inject an unrelated glitch frame mid-session — must also invoke extractStripRows ZERO times!
+            if idx == 1 {
+                baselineSession.appendFrame(glitchBGRA, ignoreBottomOut: true)
+                let pGlitch = feedZeroCopy(glitchBGRA)
+                XCTAssertTrue(pGlitch.lowConfidenceWarning)
+                XCTAssertEqual(stripExtractCalls, callsBeforeDups, "Rejected frames must never call extractStripRows")
+            }
+
+            offset += step
+            let nextFrame = docBGRA.cropped(x: 0, y: offset, width: width, height: viewportH)
+            let pBase = baselineSession.appendFrame(nextFrame, ignoreBottomOut: true)
+            let pZero = feedZeroCopy(nextFrame)
+            XCTAssertEqual(pZero.lastDeltaY, pBase.lastDeltaY)
+            XCTAssertEqual(pZero.lastDeltaY, step)
+            XCTAssertFalse(pZero.lowConfidenceWarning)
+        }
+
+        XCTAssertEqual(fullExtractCalls, 1)
+        XCTAssertEqual(stripExtractCalls, steps.count)
+        XCTAssertEqual(extractedTotalRows, totalScroll)
+        XCTAssertEqual(zeroCopySession.composeFinalImage(), baselineSession.composeFinalImage())
+        XCTAssertEqual(
+            zeroCopySession.buildPreviewThumbnail(maxWidth: 160, maxTailHeight: 500),
+            baselineSession.buildPreviewThumbnail(maxWidth: 160, maxTailHeight: 500)
+        )
+
+        // Part B: Webpage with sticky header + shrinking sticky footer backfill + corner FAB in BGRA8.
+        let webW = 300
+        let webVH = 380
+        let stickyTop = 50
+        let trueStickyBottom = 40
+        let activeH = webVH - stickyTop - trueStickyBottom
+        var baseCanvas = SyntheticCanvas(width: webW, height: 900, fill: RGBA8Color(hex: 0xFFFFFF))
+        let rich = makeRichDocument(width: webW, height: 900, seedOffset: 157)
+        baseCanvas.blit(from: rich, srcY: 0, dstY: 0, height: 900)
+        baseCanvas.fillRect(x: 0, y: activeH - 18, w: webW, h: 18, color: RGBA8Color(hex: 0xFFFFFF))
+        baseCanvas.fillRect(x: 0, y: activeH + 80 - 18, w: webW, h: 18, color: RGBA8Color(hex: 0xFFFFFF))
+        let bodyDoc = baseCanvas.toPixelBuffer()
+
+        let webFrames = [0, 80, 170, 250].map { scrollY in
+            convertRGBAToBGRA(
+                makeWebPageFrame(
+                    bodyDocument: bodyDoc,
+                    scrollOffsetY: scrollY,
+                    viewportHeight: webVH,
+                    stickyTop: stickyTop,
+                    stickyBottom: trueStickyBottom,
+                    scrollbarWidth: 12,
+                    includeFloatingBadge: true
+                )
+            )
+        }
+
+        let webBaseline = ScrollStitchSession()
+        let webZeroCopy = ScrollStitchSession()
+        var webFullCalls = 0
+        var webStripCalls = 0
+
+        for frame in webFrames {
+            let pBase = webBaseline.appendFrame(frame, ignoreBottomOut: true)
+            let pZero = webZeroCopy.appendFrameWithPrecomputedLuma(
+                luma: frame.toLuma8(),
+                format: .bgra8,
+                ignoreBottomOut: true,
+                extractStripRows: { startY, height in
+                    webStripCalls += 1
+                    return frame.cropped(x: 0, y: startY, width: frame.width, height: height)
+                },
+                extractFullFrame: {
+                    webFullCalls += 1
+                    return frame
+                }
+            )
+            XCTAssertEqual(pZero.lastDeltaY, pBase.lastDeltaY)
+            XCTAssertEqual(pZero.detectedStickyTop, pBase.detectedStickyTop)
+            XCTAssertEqual(pZero.detectedStickyBottom, pBase.detectedStickyBottom)
+            XCTAssertEqual(pZero.totalHeightPixels, pBase.totalHeightPixels)
+
+            // Stationary duplicate between frames must never trigger strip extraction.
+            let callsSnapshot = webStripCalls
+            _ = webZeroCopy.appendFrameWithPrecomputedLuma(
+                luma: frame.toLuma8(),
+                format: .bgra8,
+                ignoreBottomOut: true,
+                extractStripRows: { startY, height in
+                    webStripCalls += 1
+                    return frame.cropped(x: 0, y: startY, width: frame.width, height: height)
+                },
+                extractFullFrame: {
+                    webFullCalls += 1
+                    return frame
+                }
+            )
+            XCTAssertEqual(webStripCalls, callsSnapshot)
+        }
+
+        XCTAssertEqual(webFullCalls, 1)
+        XCTAssertEqual(webZeroCopy.composeFinalImage(), webBaseline.composeFinalImage())
+        XCTAssertEqual(
+            webZeroCopy.buildPreviewThumbnail(maxWidth: 180, maxTailHeight: 450),
+            webBaseline.buildPreviewThumbnail(maxWidth: 180, maxTailHeight: 450)
+        )
+    }
 }

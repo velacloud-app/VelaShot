@@ -1,4 +1,3 @@
-import Accelerate
 import AppKit
 import CoreGraphics
 import CoreImage
@@ -77,8 +76,11 @@ public enum AnnotationCanvasRenderer {
             ctx.setBlendMode(.normal)
             ctx.interpolationQuality = .high
 
-            // 1. Pixel-mutating & privacy masking elements in exact order.
-            for element in elements {
+            // 1. Pixel-mutating & privacy masking elements in exact z-order.
+            let pixelElements = elements.filter { isPixelMutatingKind($0.kind) }
+            var pixelIdx = 0
+            while pixelIdx < pixelElements.count {
+                let element = pixelElements[pixelIdx]
                 switch element.kind {
                 case .smartErase:
                     applySmartErase(
@@ -89,6 +91,7 @@ public enum AnnotationCanvasRenderer {
                         scaleX: scaleX,
                         scaleY: scaleY
                     )
+                    pixelIdx += 1
                 case .mosaic:
                     applyMosaic(
                         element: element,
@@ -99,24 +102,28 @@ public enum AnnotationCanvasRenderer {
                         scaleY: scaleY,
                         captureScale: safeScale
                     )
+                    pixelIdx += 1
                 case .gaussianBlur:
-                    applyGaussianBlur(
-                        element: element,
-                        in: ctx,
+                    let consumed = applyGaussianBlurRun(
+                        startingAt: pixelIdx,
+                        in: pixelElements,
+                        ctx: ctx,
                         pixelW: pixelW,
                         pixelH: pixelH,
                         scaleX: scaleX,
                         scaleY: scaleY,
                         captureScale: safeScale
                     )
+                    pixelIdx += max(1, consumed)
                 case .curtain:
                     ctx.saveGState()
                     ctx.translateBy(x: 0, y: CGFloat(pixelH))
                     ctx.scaleBy(x: scaleX, y: -scaleY)
                     drawCurtain(element, in: ctx)
                     ctx.restoreGState()
+                    pixelIdx += 1
                 default:
-                    break
+                    pixelIdx += 1
                 }
             }
 
@@ -533,67 +540,7 @@ public enum AnnotationCanvasRenderer {
 
     // MARK: - Pixel-Mutating & CoreImage Passes (O(patch) Direct ROI Extraction)
 
-    /// Extracts a tight-stride RGBA8 `PixelBuffer` directly from native BGRA `ctx.data` for `topLeftRect`
-    /// using hardware SIMD `vImagePermuteChannels_ARGB8888` without creating a full-canvas snapshot.
-    private static func extractROIPixelBuffer(
-        from ctx: CGContext,
-        topLeftRect: PixelRect
-    ) -> PixelBuffer? {
-        let clamped = topLeftRect.clamped(toWidth: ctx.width, height: ctx.height)
-        guard !clamped.isEmpty, let srcBase = ctx.data else { return nil }
-        let srcStride = ctx.bytesPerRow
-        let dstStride = clamped.width * 4
-        let totalBytes = dstStride * clamped.height
-        guard srcStride >= (clamped.x + clamped.width) * 4, totalBytes > 0 else { return nil }
-
-        let srcStart = srcBase.advanced(by: clamped.y * srcStride + clamped.x * 4)
-        let bytes = [UInt8](unsafeUninitializedCapacity: totalBytes) { dstBuf, initializedCount in
-            guard let dstPtr = dstBuf.baseAddress else {
-                initializedCount = 0
-                return
-            }
-            var srcVImage = vImage_Buffer(
-                data: UnsafeMutableRawPointer(mutating: srcStart),
-                height: vImagePixelCount(clamped.height),
-                width: vImagePixelCount(clamped.width),
-                rowBytes: srcStride
-            )
-            var dstVImage = vImage_Buffer(
-                data: UnsafeMutableRawPointer(dstPtr),
-                height: vImagePixelCount(clamped.height),
-                width: vImagePixelCount(clamped.width),
-                rowBytes: dstStride
-            )
-            // Native BGRA [0:B, 1:G, 2:R, 3:A] -> RGBA [2:R, 1:G, 0:B, 3:A]
-            let permuteMap: [UInt8] = [2, 1, 0, 3]
-            let err = vImagePermuteChannels_ARGB8888(&srcVImage, &dstVImage, permuteMap, vImage_Flags(kvImageNoFlags))
-            if err != kvImageNoError {
-                let srcBytes = srcStart.assumingMemoryBound(to: UInt8.self)
-                for row in 0..<clamped.height {
-                    let sRow = row * srcStride
-                    let dRow = row * dstStride
-                    var x = 0
-                    while x < dstStride {
-                        dstPtr[dRow + x] = srcBytes[sRow + x + 2]
-                        dstPtr[dRow + x + 1] = srcBytes[sRow + x + 1]
-                        dstPtr[dRow + x + 2] = srcBytes[sRow + x]
-                        dstPtr[dRow + x + 3] = srcBytes[sRow + x + 3]
-                        x += 4
-                    }
-                }
-            }
-            initializedCount = totalBytes
-        }
-        return PixelBuffer(
-            width: clamped.width,
-            height: clamped.height,
-            format: .rgba8,
-            bytesPerRow: dstStride,
-            bytes: bytes
-        )
-    }
-
-    /// Extracts a zero-swizzle native BGRA8888 `CGImage` directly from `ctx.data` for CoreImage filters.
+    /// Extracts a zero-swizzle, zero-fill-free native BGRA8888 `CGImage` directly from `ctx.data` for CoreImage filters.
     private static func extractROICGImage(
         from ctx: CGContext,
         topLeftRect: PixelRect
@@ -602,23 +549,32 @@ public enum AnnotationCanvasRenderer {
         guard !clamped.isEmpty, let srcBase = ctx.data else { return nil }
         let srcStride = ctx.bytesPerRow
         let dstStride = clamped.width * 4
-        let totalBytes = dstStride * clamped.height
-        guard srcStride >= (clamped.x + clamped.width) * 4, totalBytes > 0 else { return nil }
+        let (totalBytes, overflow) = dstStride.multipliedReportingOverflow(by: clamped.height)
+        guard !overflow, srcStride >= (clamped.x + clamped.width) * 4, totalBytes > 0 else { return nil }
 
-        var data = Data(count: totalBytes)
-        data.withUnsafeMutableBytes { dstRaw in
-            guard let dstBase = dstRaw.baseAddress else { return }
-            if clamped.x == 0 && dstStride == srcStride {
-                memcpy(dstBase, srcBase.advanced(by: clamped.y * srcStride), totalBytes)
-            } else {
-                for row in 0..<clamped.height {
-                    let srcOffset = (clamped.y + row) * srcStride + clamped.x * 4
-                    let dstOffset = row * dstStride
-                    memcpy(dstBase.advanced(by: dstOffset), srcBase.advanced(by: srcOffset), dstStride)
-                }
+        guard let rawBuffer = malloc(totalBytes) else { return nil }
+        if clamped.x == 0 && dstStride == srcStride {
+            memcpy(rawBuffer, srcBase.advanced(by: clamped.y * srcStride), totalBytes)
+        } else {
+            for row in 0..<clamped.height {
+                let srcOffset = (clamped.y + row) * srcStride + clamped.x * 4
+                let dstOffset = row * dstStride
+                memcpy(rawBuffer.advanced(by: dstOffset), srcBase.advanced(by: srcOffset), dstStride)
             }
         }
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+
+        guard let provider = CGDataProvider(
+            dataInfo: rawBuffer,
+            data: rawBuffer,
+            size: totalBytes,
+            releaseData: { info, _, _ in
+                free(info)
+            }
+        ) else {
+            free(rawBuffer)
+            return nil
+        }
+
         return CGImage(
             width: clamped.width,
             height: clamped.height,
@@ -634,6 +590,8 @@ public enum AnnotationCanvasRenderer {
         )
     }
 
+    /// Performs Smart Erase IDW border reconstruction (`borderSampleThickness = 3`) in-place directly on
+    /// `ctx.data` (native BGRA8) using `SIMD4<Float>`, eliminating intermediate RGBA copies & swizzling.
     private static func applySmartErase(
         element: AnnotationElement,
         in ctx: CGContext,
@@ -649,63 +607,201 @@ public enum AnnotationCanvasRenderer {
             maxWidth: pixelW,
             maxHeight: pixelH
         )
-        guard !targetPixelRect.isEmpty else { return }
+        guard !targetPixelRect.isEmpty, let basePtr = ctx.data else { return }
 
-        // Extract ONLY the small padded ROI directly from `ctx.data` (zero full-canvas snapshot).
-        let margin = 6
-        let roiX = max(0, targetPixelRect.minX - margin)
-        let roiY = max(0, targetPixelRect.minY - margin)
-        let roiMaxX = min(pixelW, targetPixelRect.maxX + margin)
-        let roiMaxY = min(pixelH, targetPixelRect.maxY + margin)
-        let roiW = roiMaxX - roiX
-        let roiH = roiMaxY - roiY
-        guard roiW > 0, roiH > 0 else { return }
+        let stride = ctx.bytesPerRow
+        guard stride >= pixelW * 4 else { return }
+        let bytes = basePtr.assumingMemoryBound(to: UInt8.self)
 
-        let roiPixelRect = PixelRect(x: roiX, y: roiY, width: roiW, height: roiH)
-        guard let roiBuffer = extractROIPixelBuffer(from: ctx, topLeftRect: roiPixelRect) else {
-            return
+        let x0 = targetPixelRect.minX
+        let x1 = targetPixelRect.maxX
+        let y0 = targetPixelRect.minY
+        let y1 = targetPixelRect.maxY
+        let rectW = x1 - x0
+        let rectH = y1 - y0
+        let thickness = 3
+
+        let hasTop = y0 > 0
+        let hasBottom = y1 < pixelH
+        let hasLeft = x0 > 0
+        let hasRight = x1 < pixelW
+        guard hasTop || hasBottom || hasLeft || hasRight else { return }
+
+        let topStartY = max(0, y0 - thickness)
+        let topEndY = y0
+        let topCenterY = Float(topStartY + topEndY - 1) * 0.5
+
+        let bottomStartY = y1
+        let bottomEndY = min(pixelH, y1 + thickness)
+        let bottomCenterY = Float(bottomStartY + bottomEndY - 1) * 0.5
+
+        let leftStartX = max(0, x0 - thickness)
+        let leftEndX = x0
+        let leftCenterX = Float(leftStartX + leftEndX - 1) * 0.5
+
+        let rightStartX = x1
+        let rightEndX = min(pixelW, x1 + thickness)
+        let rightCenterX = Float(rightStartX + rightEndX - 1) * 0.5
+
+        var topSamples = [SIMD4<Float>](repeating: .zero, count: hasTop ? rectW : 0)
+        if hasTop {
+            let invCount = 1.0 / Float(topEndY - topStartY)
+            for col in 0..<rectW {
+                let pxOff = (x0 + col) * 4
+                var acc = SIMD4<Float>.zero
+                for py in topStartY..<topEndY {
+                    let off = py * stride + pxOff
+                    acc += SIMD4<Float>(
+                        Float(bytes[off]),
+                        Float(bytes[off + 1]),
+                        Float(bytes[off + 2]),
+                        Float(bytes[off + 3])
+                    )
+                }
+                topSamples[col] = acc * invCount
+            }
         }
 
-        let localEraseRect = PixelRect(
-            x: targetPixelRect.minX - roiX,
-            y: targetPixelRect.minY - roiY,
-            width: targetPixelRect.width,
-            height: targetPixelRect.height,
-            displayID: 0,
-            scaleFactor: Double(scaleX)
-        )
-
-        let erasedBuffer = SmartEraseSampler.erase(
-            in: roiBuffer,
-            rect: localEraseRect,
-            borderSampleThickness: 3
-        )
-        guard let erasedROIImage = PixelBufferBridge.makeCGImage(from: erasedBuffer) else {
-            return
+        var bottomSamples = [SIMD4<Float>](repeating: .zero, count: hasBottom ? rectW : 0)
+        if hasBottom {
+            let invCount = 1.0 / Float(bottomEndY - bottomStartY)
+            for col in 0..<rectW {
+                let pxOff = (x0 + col) * 4
+                var acc = SIMD4<Float>.zero
+                for py in bottomStartY..<bottomEndY {
+                    let off = py * stride + pxOff
+                    acc += SIMD4<Float>(
+                        Float(bytes[off]),
+                        Float(bytes[off + 1]),
+                        Float(bytes[off + 2]),
+                        Float(bytes[off + 3])
+                    )
+                }
+                bottomSamples[col] = acc * invCount
+            }
         }
 
-        let dstBottomLeft = CGRect(
-            x: roiX,
-            y: pixelH - (roiY + roiH),
-            width: roiW,
-            height: roiH
-        )
-        let clipBottomLeft = bottomLeftPixelRect(
-            from: element.rect.standardized,
-            pixelH: pixelH,
-            scaleX: scaleX,
-            scaleY: scaleY,
-            maxWidth: pixelW,
-            maxHeight: pixelH
-        )
-        ctx.saveGState()
-        if !clipBottomLeft.isEmpty {
-            ctx.clip(to: clipBottomLeft)
+        var leftSamples = [SIMD4<Float>](repeating: .zero, count: hasLeft ? rectH : 0)
+        if hasLeft {
+            let invCount = 1.0 / Float(leftEndX - leftStartX)
+            for row in 0..<rectH {
+                let rowBase = (y0 + row) * stride
+                var acc = SIMD4<Float>.zero
+                for px in leftStartX..<leftEndX {
+                    let off = rowBase + px * 4
+                    acc += SIMD4<Float>(
+                        Float(bytes[off]),
+                        Float(bytes[off + 1]),
+                        Float(bytes[off + 2]),
+                        Float(bytes[off + 3])
+                    )
+                }
+                leftSamples[row] = acc * invCount
+            }
         }
-        ctx.setBlendMode(.copy)
-        ctx.interpolationQuality = .none
-        ctx.draw(erasedROIImage, in: dstBottomLeft)
-        ctx.restoreGState()
+
+        var rightSamples = [SIMD4<Float>](repeating: .zero, count: hasRight ? rectH : 0)
+        if hasRight {
+            let invCount = 1.0 / Float(rightEndX - rightStartX)
+            for row in 0..<rectH {
+                let rowBase = (y0 + row) * stride
+                var acc = SIMD4<Float>.zero
+                for px in rightStartX..<rightEndX {
+                    let off = rowBase + px * 4
+                    acc += SIMD4<Float>(
+                        Float(bytes[off]),
+                        Float(bytes[off + 1]),
+                        Float(bytes[off + 2]),
+                        Float(bytes[off + 3])
+                    )
+                }
+                rightSamples[row] = acc * invCount
+            }
+        }
+
+        var leftWeights = [Float](repeating: 0.0, count: hasLeft ? rectW : 0)
+        if hasLeft {
+            for col in 0..<rectW {
+                leftWeights[col] = 1.0 / max(1.0, Float(x0 + col) - leftCenterX)
+            }
+        }
+
+        var rightWeights = [Float](repeating: 0.0, count: hasRight ? rectW : 0)
+        if hasRight {
+            for col in 0..<rectW {
+                rightWeights[col] = 1.0 / max(1.0, rightCenterX - Float(x0 + col))
+            }
+        }
+
+        let zeroVec = SIMD4<Float>.zero
+        let maxVec = SIMD4<Float>(repeating: 255.0)
+
+        topSamples.withUnsafeBufferPointer { topBuf in
+            bottomSamples.withUnsafeBufferPointer { bottomBuf in
+                leftSamples.withUnsafeBufferPointer { leftBuf in
+                    rightSamples.withUnsafeBufferPointer { rightBuf in
+                        leftWeights.withUnsafeBufferPointer { leftWBuf in
+                            rightWeights.withUnsafeBufferPointer { rightWBuf in
+                                let topPtr = topBuf.baseAddress
+                                let bottomPtr = bottomBuf.baseAddress
+                                let leftPtr = leftBuf.baseAddress
+                                let rightPtr = rightBuf.baseAddress
+                                let leftWPtr = leftWBuf.baseAddress
+                                let rightWPtr = rightWBuf.baseAddress
+
+                                for row in 0..<rectH {
+                                    let py = y0 + row
+                                    let pyF = Float(py)
+                                    let wTop: Float = hasTop ? 1.0 / max(1.0, pyF - topCenterY) : 0.0
+                                    let wBottom: Float = hasBottom ? 1.0 / max(1.0, bottomCenterY - pyF) : 0.0
+                                    let leftSample = hasLeft ? leftPtr![row] : zeroVec
+                                    let rightSample = hasRight ? rightPtr![row] : zeroVec
+                                    let rowBase = bytes.advanced(by: py * stride)
+
+                                    var col = 0
+                                    var dstOff = x0 * 4
+                                    while col < rectW {
+                                        var acc = zeroVec
+                                        var wSum: Float = 0.0
+
+                                        if hasTop {
+                                            acc += topPtr![col] * wTop
+                                            wSum += wTop
+                                        }
+                                        if hasBottom {
+                                            acc += bottomPtr![col] * wBottom
+                                            wSum += wBottom
+                                        }
+                                        if hasLeft {
+                                            let wLeft = leftWPtr![col]
+                                            acc += leftSample * wLeft
+                                            wSum += wLeft
+                                        }
+                                        if hasRight {
+                                            let wRight = rightWPtr![col]
+                                            acc += rightSample * wRight
+                                            wSum += wRight
+                                        }
+
+                                        if wSum > 0 {
+                                            let res = (acc * (1.0 / wSum))
+                                                .rounded(.toNearestOrAwayFromZero)
+                                                .clamped(lowerBound: zeroVec, upperBound: maxVec)
+                                            rowBase[dstOff] = UInt8(res[0])
+                                            rowBase[dstOff + 1] = UInt8(res[1])
+                                            rowBase[dstOff + 2] = UInt8(res[2])
+                                            rowBase[dstOff + 3] = UInt8(res[3])
+                                        }
+                                        col += 1
+                                        dstOff += 4
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static func applyMosaic(
@@ -797,6 +893,184 @@ public enum AnnotationCanvasRenderer {
 
             bandTopY = bandBottomY
         }
+    }
+
+    /// Batches consecutive non-interfering `.gaussianBlur` elements sharing the same radius into a single
+    /// CoreImage GPU pass whenever their combined padded ROI is compact (<= 8,192 px & <= 1.5x sum area),
+    /// while preserving exact z-order semantics and falling back to banded single-element blur otherwise.
+    private static func applyGaussianBlurRun(
+        startingAt startIdx: Int,
+        in pixelElements: [AnnotationElement],
+        ctx: CGContext,
+        pixelW: Int,
+        pixelH: Int,
+        scaleX: CGFloat,
+        scaleY: CGFloat,
+        captureScale: Double
+    ) -> Int {
+        let first = pixelElements[startIdx]
+        let clampedIntensity = min(0.95, max(0.1, first.intensity))
+        let radius = max(2.0, (4.0 + clampedIntensity * 24.0) * max(1.0, captureScale))
+        let pad = max(1, Int(ceil(3.0 * radius)))
+        let maxBatchDim = 8_192
+
+        struct BlurEntry {
+            let target: PixelRect
+            let roi: PixelRect
+            let clipBottomLeft: CGRect
+        }
+
+        var batch: [BlurEntry] = []
+        var unionTargetMinX = Int.max
+        var unionTargetMinY = Int.max
+        var unionTargetMaxX = 0
+        var unionTargetMaxY = 0
+        var unionROIMinX = Int.max
+        var unionROIMinY = Int.max
+        var unionROIMaxX = 0
+        var unionROIMaxY = 0
+        var sumROIArea: Int64 = 0
+        var consumed = 0
+
+        var cursor = startIdx
+        while cursor < pixelElements.count {
+            let candidate = pixelElements[cursor]
+            guard candidate.kind == .gaussianBlur else { break }
+            let candIntensity = min(0.95, max(0.1, candidate.intensity))
+            guard abs(candIntensity - clampedIntensity) < 1e-6 else { break }
+
+            let target = topLeftPixelRect(
+                from: candidate.rect.standardized,
+                scaleX: scaleX,
+                scaleY: scaleY,
+                maxWidth: pixelW,
+                maxHeight: pixelH
+            )
+            let clipBL = bottomLeftPixelRect(
+                from: candidate.rect.standardized,
+                pixelH: pixelH,
+                scaleX: scaleX,
+                scaleY: scaleY,
+                maxWidth: pixelW,
+                maxHeight: pixelH
+            )
+            if target.isEmpty || clipBL.isEmpty {
+                consumed += 1
+                cursor += 1
+                continue
+            }
+
+            let roiX = max(0, target.minX - pad)
+            let roiY = max(0, target.minY - pad)
+            let roiMaxX = min(pixelW, target.maxX + pad)
+            let roiMaxY = min(pixelH, target.maxY + pad)
+            let roi = PixelRect(x: roiX, y: roiY, width: roiMaxX - roiX, height: roiMaxY - roiY)
+            guard !roi.isEmpty else {
+                consumed += 1
+                cursor += 1
+                continue
+            }
+
+            // Never batch if any earlier element's mutated target falls inside this element's blur kernel ROI.
+            var interferes = false
+            for prev in batch {
+                if prev.target.minX < roi.maxX && prev.target.maxX > roi.minX &&
+                    prev.target.minY < roi.maxY && prev.target.maxY > roi.minY {
+                    interferes = true
+                    break
+                }
+            }
+            if interferes {
+                break
+            }
+
+            let nextROIMinX = min(unionROIMinX, roi.minX)
+            let nextROIMinY = min(unionROIMinY, roi.minY)
+            let nextROIMaxX = max(unionROIMaxX, roi.maxX)
+            let nextROIMaxY = max(unionROIMaxY, roi.maxY)
+            let nextROIW = nextROIMaxX - nextROIMinX
+            let nextROIH = nextROIMaxY - nextROIMinY
+            let nextSumArea = sumROIArea + Int64(roi.width) * Int64(roi.height)
+            let nextUnionArea = Int64(nextROIW) * Int64(nextROIH)
+
+            if nextROIW > maxBatchDim || nextROIH > maxBatchDim {
+                break
+            }
+            if !batch.isEmpty && nextUnionArea * 2 > nextSumArea * 3 {
+                break
+            }
+
+            batch.append(BlurEntry(target: target, roi: roi, clipBottomLeft: clipBL))
+            unionTargetMinX = min(unionTargetMinX, target.minX)
+            unionTargetMinY = min(unionTargetMinY, target.minY)
+            unionTargetMaxX = max(unionTargetMaxX, target.maxX)
+            unionTargetMaxY = max(unionTargetMaxY, target.maxY)
+            unionROIMinX = nextROIMinX
+            unionROIMinY = nextROIMinY
+            unionROIMaxX = nextROIMaxX
+            unionROIMaxY = nextROIMaxY
+            sumROIArea = nextSumArea
+            consumed += 1
+            cursor += 1
+        }
+
+        if batch.count >= 2, let filter = CIFilter(name: "CIGaussianBlur") {
+            let unionROI = PixelRect(
+                x: unionROIMinX,
+                y: unionROIMinY,
+                width: unionROIMaxX - unionROIMinX,
+                height: unionROIMaxY - unionROIMinY
+            )
+            let unionTargetW = unionTargetMaxX - unionTargetMinX
+            let unionTargetH = unionTargetMaxY - unionTargetMinY
+            if let roiImage = extractROICGImage(from: ctx, topLeftRect: unionROI) {
+                let ciImage = CIImage(cgImage: roiImage)
+                filter.setValue(ciImage.clampedToExtent(), forKey: kCIInputImageKey)
+                filter.setValue(radius, forKey: kCIInputRadiusKey)
+
+                let localUnionTargetCI = CGRect(
+                    x: unionTargetMinX - unionROI.minX,
+                    y: unionROI.maxY - unionTargetMaxY,
+                    width: unionTargetW,
+                    height: unionTargetH
+                )
+                if let output = filter.outputImage {
+                    let cropCI = localUnionTargetCI.intersection(ciImage.extent)
+                    if !cropCI.isEmpty,
+                       let blurredUnion = ciContext.createCGImage(output.cropped(to: cropCI), from: cropCI) {
+                        let unionDstBottomLeft = CGRect(
+                            x: unionTargetMinX,
+                            y: pixelH - unionTargetMaxY,
+                            width: unionTargetW,
+                            height: unionTargetH
+                        )
+                        let clipPath = CGMutablePath()
+                        for entry in batch {
+                            clipPath.addRect(entry.clipBottomLeft)
+                        }
+                        ctx.saveGState()
+                        ctx.addPath(clipPath)
+                        ctx.clip()
+                        ctx.interpolationQuality = .high
+                        ctx.draw(blurredUnion, in: unionDstBottomLeft)
+                        ctx.restoreGState()
+                        return consumed
+                    }
+                }
+            }
+        }
+
+        // Single element (or fallback when oversized / interfering / sparse): use exact banded blur.
+        applyGaussianBlur(
+            element: first,
+            in: ctx,
+            pixelW: pixelW,
+            pixelH: pixelH,
+            scaleX: scaleX,
+            scaleY: scaleY,
+            captureScale: captureScale
+        )
+        return 1
     }
 
     private static func applyGaussianBlur(
@@ -1279,6 +1553,14 @@ public enum AnnotationCanvasRenderer {
         backdrop: BackdropStyle,
         outputScale: Double
     ) -> CGImage? {
+        if let gpuRendered = MetalBackdropRenderer.shared?.render(
+            contentImage: contentImage,
+            backdrop: backdrop,
+            outputScale: outputScale
+        ) {
+            return gpuRendered
+        }
+
         let safeScale = outputScale > 0 ? outputScale : 1.0
         let paddingPx = max(0, Int((max(0.0, backdrop.padding) * safeScale).rounded()))
         let finalW = contentImage.width + paddingPx * 2

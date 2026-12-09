@@ -162,6 +162,135 @@ public enum PixelRulerEngine {
         )
     }
 
+    /// Zero-allocation four-way edge scan operating directly on a 4-channel 8-bit pixel buffer pointer
+    /// (`RGBA`, `BGRA`, `ARGB`, or `ABGR` — 4-channel Euclidean distance squared is permutation-invariant).
+    /// Produces bit-exact results identical to `measure(in:atX:y:scaleFactor:colorThreshold:)`.
+    public static func measureDirect4Channel(
+        baseAddress: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        atX x: Int,
+        y: Int,
+        scaleFactor: Double = 2.0,
+        colorThreshold: Double = 18.0
+    ) -> PixelRulerMeasurement? {
+        guard width > 0,
+              height > 0,
+              bytesPerRow >= width * 4,
+              x >= 0, x < width,
+              y >= 0, y < height else {
+            return nil
+        }
+
+        let threshold = max(0.0, colorThreshold)
+        let thresholdSq = threshold * threshold
+        // Maximum possible 4-channel squared Euclidean distance is 4 * 255^2 = 260,100 (fits cleanly in Int32).
+        // For any non-negative integer d <= 260,100, Double(d) > thresholdSq iff d > Int32(floor(thresholdSq)).
+        let thresholdSqInt: Int32
+        if !thresholdSq.isFinite || thresholdSq >= 260_100.0 {
+            thresholdSqInt = Int32.max
+        } else {
+            thresholdSqInt = Int32(floor(thresholdSq))
+        }
+
+        let seedPtr = baseAddress.advanced(by: y * bytesPerRow + x * 4)
+        let s0 = Int32(seedPtr[0])
+        let s1 = Int32(seedPtr[1])
+        let s2 = Int32(seedPtr[2])
+        let s3 = Int32(seedPtr[3])
+
+        let left = scanDirect4Channel(
+            seedPtr: seedPtr,
+            byteStep: -4,
+            maxSteps: x,
+            s0: s0, s1: s1, s2: s2, s3: s3,
+            thresholdSqInt: thresholdSqInt
+        )
+        let right = scanDirect4Channel(
+            seedPtr: seedPtr,
+            byteStep: 4,
+            maxSteps: width - 1 - x,
+            s0: s0, s1: s1, s2: s2, s3: s3,
+            thresholdSqInt: thresholdSqInt
+        )
+        let up = scanDirect4Channel(
+            seedPtr: seedPtr,
+            byteStep: -bytesPerRow,
+            maxSteps: y,
+            s0: s0, s1: s1, s2: s2, s3: s3,
+            thresholdSqInt: thresholdSqInt
+        )
+        let down = scanDirect4Channel(
+            seedPtr: seedPtr,
+            byteStep: bytesPerRow,
+            maxSteps: height - 1 - y,
+            s0: s0, s1: s1, s2: s2, s3: s3,
+            thresholdSqInt: thresholdSqInt
+        )
+
+        return PixelRulerMeasurement(
+            originX: x,
+            originY: y,
+            leftDistancePx: left,
+            rightDistancePx: right,
+            upDistancePx: up,
+            downDistancePx: down,
+            scaleFactor: scaleFactor
+        )
+    }
+
+    @inline(__always)
+    private static func scanDirect4Channel(
+        seedPtr: UnsafePointer<UInt8>,
+        byteStep: Int,
+        maxSteps: Int,
+        s0: Int32,
+        s1: Int32,
+        s2: Int32,
+        s3: Int32,
+        thresholdSqInt: Int32
+    ) -> Int {
+        guard maxSteps > 0 else { return 0 }
+        var p0 = s0
+        var p1 = s1
+        var p2 = s2
+        var p3 = s3
+        var ptr = seedPtr
+        var distance = 0
+
+        while distance < maxSteps {
+            ptr = ptr.advanced(by: byteStep)
+            let c0 = Int32(ptr[0])
+            let c1 = Int32(ptr[1])
+            let c2 = Int32(ptr[2])
+            let c3 = Int32(ptr[3])
+
+            let sd0 = c0 - s0
+            let sd1 = c1 - s1
+            let sd2 = c2 - s2
+            let sd3 = c3 - s3
+            if sd0 * sd0 + sd1 * sd1 + sd2 * sd2 + sd3 * sd3 > thresholdSqInt {
+                break
+            }
+
+            let ld0 = c0 - p0
+            let ld1 = c1 - p1
+            let ld2 = c2 - p2
+            let ld3 = c3 - p3
+            if ld0 * ld0 + ld1 * ld1 + ld2 * ld2 + ld3 * ld3 > thresholdSqInt {
+                break
+            }
+
+            distance += 1
+            p0 = c0
+            p1 = c1
+            p2 = c2
+            p3 = c3
+        }
+        return distance
+    }
+
     private static func scan(
         in buffer: PixelBuffer,
         fromX startX: Int,

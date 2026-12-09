@@ -131,6 +131,8 @@ public final class CaptureOverlayController {
 
     private var overlayPanels: [OverlayPanel] = []
     private var displayViews: [UInt32: OverlayDisplayView] = [:]
+    private var pooledPanelsByDisplayID: [UInt32: (panel: OverlayPanel, view: OverlayDisplayView)] = [:]
+    private var poolInvalidatedDuringSession: Bool = false
     private var activeDisplayID: UInt32?
     private var isCompleting: Bool = false
     private var previousFrontmostApp: NSRunningApplication?
@@ -182,6 +184,8 @@ public final class CaptureOverlayController {
     private var countdownCancelCallback: (@MainActor () -> Void)?
     private nonisolated(unsafe) var countdownKeyMonitor: Any?
     private nonisolated(unsafe) var overlayKeyMonitor: Any?
+    private nonisolated(unsafe) var screenParametersObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var appTerminateObserver: NSObjectProtocol?
     fileprivate var lastPointerUpUptime: TimeInterval?
 
     private static var overlayWindowLevel: NSWindow.Level {
@@ -189,9 +193,34 @@ public final class CaptureOverlayController {
         NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) - 1)
     }
 
-    public init() {}
+    public init() {
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.invalidatePanelPool()
+            }
+        }
+        appTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.teardownAndPurgePool()
+            }
+        }
+    }
 
     deinit {
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = appTerminateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let monitor = countdownKeyMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -255,6 +284,8 @@ public final class CaptureOverlayController {
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
 
+        poolInvalidatedDuringSession = false
+
         for frame in snapshot.displayFrames {
             let appKitRect = frame.descriptor.appKitFrame
             let nsRect = NSRect(
@@ -264,31 +295,60 @@ public final class CaptureOverlayController {
                 height: appKitRect.height
             )
 
-            let panel = OverlayPanel(
-                contentRect: nsRect,
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            panel.level = Self.overlayWindowLevel
-            // Re-apply full display frame AFTER raising window level without forcing an empty pre-draw.
-            panel.setFrame(nsRect, display: false)
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            panel.isOpaque = true
-            panel.backgroundColor = .clear
-            panel.hasShadow = false
-            panel.hidesOnDeactivate = false
-            panel.acceptsMouseMovedEvents = true
-            panel.ignoresMouseEvents = false
+            let panel: OverlayPanel
+            let view: OverlayDisplayView
+            if let pooled = pooledPanelsByDisplayID.removeValue(forKey: frame.displayID) {
+                panel = pooled.panel
+                view = pooled.view
+                panel.level = Self.overlayWindowLevel
+                panel.setFrame(nsRect, display: false)
+                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                panel.isOpaque = true
+                panel.backgroundColor = .clear
+                panel.hasShadow = false
+                panel.hidesOnDeactivate = false
+                panel.acceptsMouseMovedEvents = true
+                panel.ignoresMouseEvents = false
+                view.reconfigure(
+                    frame: NSRect(origin: .zero, size: nsRect.size),
+                    descriptor: frame.descriptor,
+                    displayImage: frame.image,
+                    mode: mode,
+                    controller: self
+                )
+                if panel.contentView !== view {
+                    panel.contentView = view
+                }
+            } else {
+                let freshPanel = OverlayPanel(
+                    contentRect: nsRect,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                freshPanel.isReleasedWhenClosed = false
+                freshPanel.level = Self.overlayWindowLevel
+                // Re-apply full display frame AFTER raising window level without forcing an empty pre-draw.
+                freshPanel.setFrame(nsRect, display: false)
+                freshPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                freshPanel.isOpaque = true
+                freshPanel.backgroundColor = .clear
+                freshPanel.hasShadow = false
+                freshPanel.hidesOnDeactivate = false
+                freshPanel.acceptsMouseMovedEvents = true
+                freshPanel.ignoresMouseEvents = false
 
-            let view = OverlayDisplayView(
-                frame: NSRect(origin: .zero, size: nsRect.size),
-                descriptor: frame.descriptor,
-                displayImage: frame.image,
-                mode: mode,
-                controller: self
-            )
-            panel.contentView = view
+                let freshView = OverlayDisplayView(
+                    frame: NSRect(origin: .zero, size: nsRect.size),
+                    descriptor: frame.descriptor,
+                    displayImage: frame.image,
+                    mode: mode,
+                    controller: self
+                )
+                freshPanel.contentView = freshView
+                panel = freshPanel
+                view = freshView
+            }
 
             overlayPanels.append(panel)
             displayViews[frame.displayID] = view
@@ -321,6 +381,17 @@ public final class CaptureOverlayController {
             }
 
             panel.orderFrontRegardless()
+        }
+
+        // Purge any unused pooled panels for displays that are no longer online.
+        if !pooledPanelsByDisplayID.isEmpty {
+            for (_, stale) in pooledPanelsByDisplayID {
+                stale.view.releaseAllResources(preserveForPool: false)
+                stale.panel.orderOut(nil)
+                stale.panel.contentView = nil
+                stale.panel.close()
+            }
+            pooledPanelsByDisplayID.removeAll()
         }
 
         if let focusID = initialFocusDisplayID,
@@ -451,8 +522,28 @@ public final class CaptureOverlayController {
         teardownOverlayPresentationResources()
     }
 
-    /// Closes visible overlay panels & releases full-screen frozen snapshot memory immediately without
-    /// incrementing `sessionGeneration` or cancelling an in-flight async completion task.
+    /// Dismisses any active overlay and permanently closes/releases all warm-pooled panels (e.g. on app termination).
+    public func teardownAndPurgePool() {
+        dismiss()
+        invalidatePanelPool()
+    }
+
+    private func invalidatePanelPool() {
+        if isActive {
+            poolInvalidatedDuringSession = true
+        }
+        for (_, entry) in pooledPanelsByDisplayID {
+            entry.view.releaseAllResources(preserveForPool: false)
+            entry.panel.orderOut(nil)
+            entry.panel.contentView = nil
+            entry.panel.close()
+        }
+        pooledPanelsByDisplayID.removeAll()
+    }
+
+    /// Hides visible overlay panels, releases ALL full-screen frozen snapshot & pixel memory immediately,
+    /// and returns clean empty panels to the warm pool for instant next-hotkey reuse (without incrementing
+    /// `sessionGeneration` or cancelling an in-flight async completion task).
     private func teardownOverlayPresentationResources() {
         removeOverlayKeyMonitor()
 
@@ -466,16 +557,30 @@ public final class CaptureOverlayController {
 
         cleanupCountdownHUD()
 
-        for (_, view) in displayViews {
-            view.releaseAllResources()
+        let shouldPool = !poolInvalidatedDuringSession
+        var returnedPanelIDs: Set<ObjectIdentifier> = []
+
+        for (displayID, view) in displayViews {
+            view.releaseAllResources(preserveForPool: shouldPool)
+            if let panel = overlayPanels.first(where: { $0.contentView === view }) {
+                returnedPanelIDs.insert(ObjectIdentifier(panel))
+                panel.orderOut(nil)
+                if shouldPool {
+                    pooledPanelsByDisplayID[displayID] = (panel: panel, view: view)
+                } else {
+                    panel.contentView = nil
+                    panel.close()
+                }
+            }
         }
-        for panel in overlayPanels {
+        for panel in overlayPanels where !returnedPanelIDs.contains(ObjectIdentifier(panel)) {
             panel.orderOut(nil)
             panel.contentView = nil
             panel.close()
         }
         overlayPanels.removeAll()
         displayViews.removeAll()
+        poolInvalidatedDuringSession = false
 
         // Immediately drop full-screen frozen snapshot references so memory returns to baseline.
         currentSnapshot = nil
@@ -1806,11 +1911,43 @@ private final class OverlayBackdropHostView: NSView {
         CATransaction.commit()
     }
 
+    func reconfigure(frame: NSRect, displayImage: CGImage) {
+        if self.frame != frame {
+            self.frame = frame
+        }
+        lastDimBounds = .zero
+        lastDimCutout = nil
+        lastDimCornerRadius = -1
+        lastDimAlpha = -1
+        lastEffectRect = .zero
+        lastEffectImageID = nil
+        lastEffectHidden = true
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backgroundLayer.frame = bounds
+        backgroundLayer.contents = displayImage
+        dimMaskLayer.frame = bounds
+        dimMaskLayer.path = nil
+        selectionEffectLayer.isHidden = true
+        selectionEffectLayer.contents = nil
+        CATransaction.commit()
+    }
+
     func releaseResources() {
+        lastDimBounds = .zero
+        lastDimCutout = nil
+        lastDimCornerRadius = -1
+        lastDimAlpha = -1
+        lastEffectRect = .zero
+        lastEffectImageID = nil
+        lastEffectHidden = true
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         backgroundLayer.contents = nil
         selectionEffectLayer.contents = nil
+        selectionEffectLayer.isHidden = true
         dimMaskLayer.path = nil
         CATransaction.commit()
     }
@@ -1873,7 +2010,7 @@ private final class OverlayHoverChromeView: NSView {
     private let innerSpecLayer = CAShapeLayer()
     private let cornerBracketsLayer = CAShapeLayer()
 
-    private let backingScale: CGFloat
+    private var backingScale: CGFloat
     private var lastHighlightRect: Rect2D?
     private var lastCornerRadius: CGFloat = -1
     private var lastIsSubElement: Bool = false
@@ -2067,15 +2204,39 @@ private final class OverlayHoverChromeView: NSView {
         crosshairVBottom.isHidden = bottomH <= 0
     }
 
+    func reconfigure(frame: NSRect, backingScale: Double) {
+        self.backingScale = CGFloat(max(1.0, backingScale))
+        if self.frame != frame {
+            self.frame = frame
+        }
+        releaseResources()
+    }
+
     func releaseResources() {
+        lastHighlightRect = nil
+        lastCornerRadius = -1
+        lastIsSubElement = false
+        lastCrosshairPoint = nil
+        lastCrosshairVisible = false
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tintFillLayer.path = nil
+        tintFillLayer.isHidden = true
         outerContrastLayer.path = nil
+        outerContrastLayer.isHidden = true
         glowBorderLayer.path = nil
+        glowBorderLayer.isHidden = true
         mainBorderLayer.path = nil
+        mainBorderLayer.isHidden = true
         innerSpecLayer.path = nil
+        innerSpecLayer.isHidden = true
         cornerBracketsLayer.path = nil
+        cornerBracketsLayer.isHidden = true
+        crosshairHLeft.isHidden = true
+        crosshairHRight.isHidden = true
+        crosshairVTop.isHidden = true
+        crosshairVBottom.isHidden = true
         CATransaction.commit()
     }
 
@@ -2297,6 +2458,13 @@ private final class OverlayDimensionBadgeView: NSView {
         }
     }
 
+    func reset() {
+        cachedKey = ""
+        attributedContent = NSAttributedString()
+        contentTextSize = .zero
+        isHidden = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let pillRect = bounds
@@ -2351,280 +2519,6 @@ private final class OverlayChromeCanvasView: NSView {
     }
 }
 
-/// Compact 160×188 GPU-shadowed Snipaste-style 15×11 edge-to-edge pixel loupe card.
-/// Moves via GPU `frame.origin` and features luminous center-axis crosshair bands, live drag size,
-/// color swatch readout, and concise keyboard hints.
-@MainActor
-private final class OverlayMagnifierView: NSView {
-    static let patchCols: Int = 15
-    static let patchRows: Int = 11
-    static let cardSize = NSSize(width: 160, height: 188)
-
-    private static let gridWidth: CGFloat = 150
-    private static let gridHeight: CGFloat = 110
-    private static let gridOriginX: CGFloat = (cardSize.width - gridWidth) * 0.5
-    private static let gridOriginY: CGFloat = 5
-    private static let cellSize: CGFloat = 10.0
-
-    private static let sRGBSpace: CGColorSpace =
-        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    private static let cardBGColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [18.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, 0.90])
-        ?? CGColor(red: 0.07, green: 0.08, blue: 0.10, alpha: 0.90)
-    private static let gridLineColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [1.0, 1.0, 1.0, 0.12])
-        ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0.12)
-    private static let axisBandFillColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [10.0 / 255.0, 132.0 / 255.0, 1.0, 0.22])
-        ?? CGColor(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 0.22)
-    private static let axisRailStrokeColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [90.0 / 255.0, 200.0 / 255.0, 250.0 / 255.0, 0.62])
-        ?? CGColor(red: 0.35, green: 0.78, blue: 0.98, alpha: 0.62)
-    private static let outerGraphiteColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [0x0D / 255.0, 0x0F / 255.0, 0x14 / 255.0, 0.96])
-        ?? CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.96)
-    private static let innerWhiteColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [1, 1, 1, 0.98])
-        ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0.98)
-    private static let gridBezelColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [1, 1, 1, 0.18])
-        ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0.18)
-    private static let cardRimColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [1, 1, 1, 0.22])
-        ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0.22)
-    private static let swatchRimColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [1, 1, 1, 0.48])
-        ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0.48)
-
-    private static let truncPara: NSParagraphStyle = {
-        let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byTruncatingTail
-        return p
-    }()
-    private static let posAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .medium),
-        .foregroundColor: NSColor.white.withAlphaComponent(0.80),
-        .paragraphStyle: truncPara
-    ]
-    private static let dragSizeAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
-        .foregroundColor: NSColor(srgbRed: 0x64 / 255.0, green: 0xD2 / 255.0, blue: 1.0, alpha: 1.0),
-        .paragraphStyle: truncPara
-    ]
-    private static let colorAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold),
-        .foregroundColor: NSColor.white,
-        .paragraphStyle: truncPara
-    ]
-    private static let hintAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 9.25, weight: .medium),
-        .foregroundColor: NSColor(srgbRed: 0x64 / 255.0, green: 0xD2 / 255.0, blue: 1.0, alpha: 0.92),
-        .paragraphStyle: truncPara
-    ]
-    private static let gridPath: CGPath = {
-        let path = CGMutablePath()
-        for col in 1..<patchCols {
-            let x = gridOriginX + CGFloat(col) * cellSize
-            path.move(to: CGPoint(x: x, y: gridOriginY))
-            path.addLine(to: CGPoint(x: x, y: gridOriginY + gridHeight))
-        }
-        for row in 1..<patchRows {
-            let y = gridOriginY + CGFloat(row) * cellSize
-            path.move(to: CGPoint(x: gridOriginX, y: y))
-            path.addLine(to: CGPoint(x: gridOriginX + gridWidth, y: y))
-        }
-        return path
-    }()
-
-    private var patchImage: CGImage?
-    private var pixelCoord: (x: Int, y: Int) = (-1, -1)
-    private var activeDragPixelSize: (w: Int, h: Int)?
-    private var centerColor: RGBA8Color = .black
-    private var colorFormat: ColorFormat = .hex
-    private var languageOverride: String?
-    private var cachedHintFormat: ColorFormat?
-    private var cachedHintText: String = ""
-
-    override var isFlipped: Bool { true }
-    override var isOpaque: Bool { false }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    init(languageOverride: String?) {
-        self.languageOverride = languageOverride
-        let rect = NSRect(origin: .zero, size: Self.cardSize)
-        super.init(frame: rect)
-        wantsLayer = true
-        layer?.masksToBounds = false
-        layer?.cornerRadius = 12
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.42
-        layer?.shadowRadius = 12
-        layer?.shadowOffset = CGSize(width: 0, height: -4)
-        layer?.shadowPath = CGPath(roundedRect: rect, cornerWidth: 12, cornerHeight: 12, transform: nil)
-        isHidden = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func update(
-        patchImage: CGImage?,
-        pixelCoord: (x: Int, y: Int),
-        activeDragPixelSize: (w: Int, h: Int)?,
-        centerColor: RGBA8Color,
-        colorFormat: ColorFormat,
-        languageOverride: String?
-    ) {
-        let dragChanged = (self.activeDragPixelSize?.w != activeDragPixelSize?.w)
-            || (self.activeDragPixelSize?.h != activeDragPixelSize?.h)
-        let changed = self.pixelCoord.x != pixelCoord.x
-            || self.pixelCoord.y != pixelCoord.y
-            || dragChanged
-            || self.centerColor != centerColor
-            || self.colorFormat != colorFormat
-            || self.languageOverride != languageOverride
-            || (self.patchImage == nil && patchImage != nil)
-
-        self.patchImage = patchImage
-        self.pixelCoord = pixelCoord
-        self.activeDragPixelSize = activeDragPixelSize
-        self.centerColor = centerColor
-        self.colorFormat = colorFormat
-        if self.languageOverride != languageOverride {
-            self.languageOverride = languageOverride
-            self.cachedHintFormat = nil
-        }
-
-        if changed {
-            needsDisplay = true
-        }
-    }
-
-    func releaseResources() {
-        patchImage = nil
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-
-        let cardRect = bounds
-        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
-
-        ctx.saveGState()
-        ctx.addPath(cardPath)
-        ctx.setFillColor(Self.cardBGColor)
-        ctx.fillPath()
-        ctx.restoreGState()
-
-        let gridRect = CGRect(x: Self.gridOriginX, y: Self.gridOriginY, width: Self.gridWidth, height: Self.gridHeight)
-        let gridClip = CGPath(roundedRect: gridRect, cornerWidth: 7.5, cornerHeight: 7.5, transform: nil)
-
-        ctx.saveGState()
-        ctx.addPath(gridClip)
-        ctx.clip()
-
-        if let patch = patchImage {
-            ctx.saveGState()
-            ctx.translateBy(x: gridRect.minX, y: gridRect.maxY)
-            ctx.scaleBy(x: 1.0, y: -1.0)
-            ctx.interpolationQuality = .none
-            ctx.draw(patch, in: CGRect(origin: .zero, size: gridRect.size))
-            ctx.restoreGState()
-        }
-
-        // Subtle pixel grid
-        ctx.setStrokeColor(Self.gridLineColor)
-        ctx.setLineWidth(0.5)
-        ctx.addPath(Self.gridPath)
-        ctx.strokePath()
-
-        // Snipaste-style translucent center crosshair bands framing the exact target pixel (col 7, row 5)
-        let cell = Self.cellSize
-        let centerColX = gridRect.minX + 7.0 * cell
-        let centerRowY = gridRect.minY + 5.0 * cell
-        let centerRect = CGRect(x: centerColX, y: centerRowY, width: cell, height: cell)
-
-        let leftBand = CGRect(x: gridRect.minX, y: centerRowY, width: centerColX - gridRect.minX, height: cell)
-        let rightBand = CGRect(x: centerRect.maxX, y: centerRowY, width: gridRect.maxX - centerRect.maxX, height: cell)
-        let topBand = CGRect(x: centerColX, y: gridRect.minY, width: cell, height: centerRowY - gridRect.minY)
-        let bottomBand = CGRect(x: centerColX, y: centerRect.maxY, width: cell, height: gridRect.maxY - centerRect.maxY)
-
-        ctx.setFillColor(Self.axisBandFillColor)
-        ctx.fill([leftBand, rightBand, topBand, bottomBand])
-
-        ctx.setStrokeColor(Self.axisRailStrokeColor)
-        ctx.setLineWidth(0.6)
-        ctx.stroke(CGRect(x: gridRect.minX, y: centerRowY, width: gridRect.width, height: cell))
-        ctx.stroke(CGRect(x: centerColX, y: gridRect.minY, width: cell, height: gridRect.height))
-
-        // Crisp double-contrast center pixel reticle
-        ctx.setStrokeColor(Self.outerGraphiteColor)
-        ctx.setLineWidth(2.4)
-        ctx.stroke(centerRect.insetBy(dx: -0.4, dy: -0.4))
-
-        ctx.setStrokeColor(Self.innerWhiteColor)
-        ctx.setLineWidth(1.25)
-        ctx.stroke(centerRect.insetBy(dx: 0.45, dy: 0.45))
-        ctx.restoreGState()
-
-        // Grid bezel
-        ctx.saveGState()
-        ctx.addPath(gridClip)
-        ctx.setStrokeColor(Self.gridBezelColor)
-        ctx.setLineWidth(0.75)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        // Card specular rim
-        ctx.saveGState()
-        ctx.addPath(cardPath)
-        ctx.setStrokeColor(Self.cardRimColor)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        // Compact 3-row footer
-        let infoY = gridRect.maxY + 7.0
-        let posRect = NSRect(x: 9.0, y: infoY, width: cardRect.width - 18.0, height: 14.0)
-        if let drag = activeDragPixelSize, drag.w > 0, drag.h > 0 {
-            let dragStr = "\(drag.w) × \(drag.h)  (\(pixelCoord.x), \(pixelCoord.y))"
-            (dragStr as NSString).draw(in: posRect, withAttributes: Self.dragSizeAttrs)
-        } else {
-            let posStr = "POS  \(pixelCoord.x), \(pixelCoord.y)"
-            (posStr as NSString).draw(in: posRect, withAttributes: Self.posAttrs)
-        }
-
-        let colorStr = ColorFormatter.format(centerColor, as: colorFormat)
-        let swatchRect = CGRect(x: 9.0, y: infoY + 19.0, width: 11.5, height: 11.5)
-        let swatchPath = CGPath(roundedRect: swatchRect, cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
-        ctx.saveGState()
-        ctx.addPath(swatchPath)
-        ctx.setFillColor(AnnotationCanvasRenderer.cgColor(from: centerColor, alphaOverride: 1.0))
-        ctx.fillPath()
-        ctx.addPath(swatchPath)
-        ctx.setStrokeColor(Self.swatchRimColor)
-        ctx.setLineWidth(0.75)
-        ctx.strokePath()
-        ctx.restoreGState()
-
-        let colorRect = NSRect(x: swatchRect.maxX + 6.0, y: infoY + 17.5, width: cardRect.width - 34.0, height: 14.5)
-        (colorStr as NSString).draw(in: colorRect, withAttributes: Self.colorAttrs)
-
-        if cachedHintFormat != colorFormat {
-            cachedHintFormat = colorFormat
-            cachedHintText = L10n.format(
-                "overlay.magnifier.hint",
-                languageOverride: languageOverride,
-                colorFormat.rawValue.uppercased()
-            )
-        }
-        let hintRect = NSRect(x: 9.0, y: infoY + 37.0, width: cardRect.width - 18.0, height: 14.0)
-        (cachedHintText as NSString).draw(in: hintRect, withAttributes: Self.hintAttrs)
-    }
-}
-
 // MARK: - Per-Display Interactive Overlay View
 
 @MainActor
@@ -2647,9 +2541,100 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
     }
 
-    private let descriptor: DisplayDescriptor
+    private struct DirectPixelView {
+        enum ChannelOrder {
+            case bgra
+            case rgba
+            case argb
+            case abgr
+        }
+
+        let cfData: CFData
+        let baseAddress: UnsafePointer<UInt8>
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let isBGRA: Bool
+        let channelOrder: ChannelOrder
+        let isSRGBDirectSafe: Bool
+        let isValid4Channel8Bit: Bool
+
+        init?(image: CGImage) {
+            guard image.width > 0,
+                  image.height > 0,
+                  image.bitsPerComponent == 8,
+                  image.bitsPerPixel == 32,
+                  image.bytesPerRow >= image.width * 4,
+                  let provider = image.dataProvider,
+                  let data = provider.data,
+                  let ptr = CFDataGetBytePtr(data) else {
+                return nil
+            }
+            let requiredBytes = (image.height - 1) * image.bytesPerRow + image.width * 4
+            guard CFDataGetLength(data) >= requiredBytes else {
+                return nil
+            }
+
+            // Exclude `.noneSkipFirst` / `.noneSkipLast` where the unused padding byte is unspecified
+            // and could trigger spurious edge differences in 4-channel ruler distance scans.
+            let alpha = image.alphaInfo
+            let byteOrder = image.bitmapInfo.intersection(.byteOrderMask)
+            let order: ChannelOrder
+            if byteOrder == .byteOrder32Little {
+                switch alpha {
+                case .premultipliedFirst, .first:
+                    order = .bgra
+                case .premultipliedLast, .last:
+                    order = .abgr
+                default:
+                    return nil
+                }
+            } else {
+                switch alpha {
+                case .premultipliedLast, .last:
+                    order = .rgba
+                case .premultipliedFirst, .first:
+                    order = .argb
+                default:
+                    return nil
+                }
+            }
+
+            self.cfData = data
+            self.baseAddress = ptr
+            self.width = image.width
+            self.height = image.height
+            self.bytesPerRow = image.bytesPerRow
+            self.isBGRA = (order == .bgra)
+            self.channelOrder = order
+            self.isSRGBDirectSafe = (image.colorSpace?.name == CGColorSpace.sRGB)
+            self.isValid4Channel8Bit = true
+        }
+
+        func readRGBA(atX x: Int, y: Int) -> RGBA8Color {
+            withExtendedLifetime(cfData) {
+                let offset = y * bytesPerRow + x * 4
+                let b0 = baseAddress[offset]
+                let b1 = baseAddress[offset + 1]
+                let b2 = baseAddress[offset + 2]
+                let b3 = baseAddress[offset + 3]
+                switch channelOrder {
+                case .bgra:
+                    return RGBA8Color(r: b2, g: b1, b: b0, a: b3)
+                case .rgba:
+                    return RGBA8Color(r: b0, g: b1, b: b2, a: b3)
+                case .argb:
+                    return RGBA8Color(r: b1, g: b2, b: b3, a: b0)
+                case .abgr:
+                    return RGBA8Color(r: b3, g: b2, b: b1, a: b0)
+                }
+            }
+        }
+    }
+
+    private var descriptor: DisplayDescriptor
     private var displayImage: CGImage?
-    private let mode: OverlayMode
+    private var mode: OverlayMode
     private weak var controller: CaptureOverlayController?
 
     private let backdropHostView: OverlayBackdropHostView
@@ -2690,8 +2675,9 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
 
     private var cursorLocalPoint: Point2D?
     private var lastMagnifierPixel: (x: Int, y: Int)?
-    private var magnifierContext: CGContext?
-    private var magnifierPatchImage: CGImage?
+    private var directPixelView: DirectPixelView?
+    private var directPixelViewAttempted: Bool = false
+    private var singlePixelContext: CGContext?
     private var magnifierCenterColor: RGBA8Color = .black
     private var magnifierPixelCoord: (x: Int, y: Int) = (0, 0)
     private var flashBadgeText: String?
@@ -2772,9 +2758,6 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
     private static let pureWhiteCG: CGColor =
         CGColor(colorSpace: sRGBSpace, components: [1.0, 1.0, 1.0, 1.0])
         ?? CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-    private static let magnifierPadBGColor: CGColor =
-        CGColor(colorSpace: sRGBSpace, components: [0.08, 0.08, 0.1, 1.0])
-        ?? CGColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0)
 
     private static let badgeTruncPara: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
@@ -2906,7 +2889,15 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         trackingArea = area
     }
 
-    func releaseAllResources() {
+    /// Resets and rebinds a warm-pooled `OverlayDisplayView` (preserving its prewarmed `OverlayFloatingToolbar`
+    /// when mode & language match) to a fresh frozen display frame in `< 1 ms`.
+    func reconfigure(
+        frame: NSRect,
+        descriptor: DisplayDescriptor,
+        displayImage: CGImage,
+        mode: OverlayMode,
+        controller: CaptureOverlayController
+    ) {
         stopHoverDisplayLink()
         sameWindowHoldTask?.cancel()
         sameWindowHoldTask = nil
@@ -2915,23 +2906,154 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         intensityPreviewTask?.cancel()
         intensityPreviewTask = nil
         removeInlineTextField()
-        floatingToolbar?.removeFromSuperview()
-        floatingToolbar = nil
+
+        if self.frame != frame {
+            self.frame = frame
+        }
+        self.descriptor = descriptor
+        self.displayImage = displayImage
+        self.mode = mode
+        self.controller = controller
+
+        self.activeTool = .select
+        self.activeColor = controller.lastUsedColor
+        self.activeStrokeWidth = controller.lastUsedStrokeWidth
+        self.activeFontSize = controller.lastUsedFontSize
+        self.activeFilled = controller.lastUsedFilled
+        self.activeIntensity = controller.lastUsedIntensity
+        self.draftAnnotation = nil
+        self.dragMode = .none
+        self.document = AnnotationDocument()
+        self.preciseWheelAccumulator = 0
+
+        self.selectionRect = nil
+        self.hoveredRect = nil
+        self.hoveredWindow = nil
+        self.selectedSingleWindow = nil
+        self.currentHoverResolution = nil
+        self.hoverDepthOffset = 0
+        self.lastDeepestLayerRect = nil
+        self.hoverGlide.reset()
+
+        self.cursorLocalPoint = nil
+        self.lastMagnifierPixel = nil
+        self.directPixelView = nil
+        self.directPixelViewAttempted = false
+        self.magnifierCenterColor = .black
+        self.magnifierPixelCoord = (0, 0)
+        self.flashBadgeText = nil
+        self.historyBannerText = nil
+        self.historyOverrideImage = nil
+        self.historyOverrideScale = nil
+
+        self.isRulerToggleActive = false
+        self.isOptionRulerActive = false
+        self.rulerProbePoint = nil
+        self.activeRulerMeasurement = nil
+        self.shiftPressedAlone = false
+
+        self.cachedSelectionBaseCrop = nil
+        self.cachedSelectionBaseCropRect = nil
+        self.cachedSelectionEffectImage = nil
+        self.lastSelectionChromeDirtyRect = .zero
+        self.toolbarPlacement = .below
+
+        let localBounds = NSRect(origin: .zero, size: frame.size)
+        let displayRect2D = Rect2D(x: 0, y: 0, width: Double(frame.size.width), height: Double(frame.size.height))
+        self.hoverIndex = HoverTargetIndex(
+            displayBounds: displayRect2D,
+            windows: controller.hoverWindowEntries(for: descriptor)
+        )
+
+        backdropHostView.reconfigure(frame: localBounds, displayImage: displayImage)
+        hoverChromeView.reconfigure(frame: localBounds, backingScale: descriptor.scaleFactor)
+        chromeOverlayView.frame = localBounds
+        chromeOverlayView.onDraw = { [weak self] ctx, dirtyRect in
+            self?.drawChrome(in: ctx, dirtyRect: dirtyRect)
+        }
+        dimensionBadgeView.reset()
+        magnifierView.reconfigure(languageOverride: controller.currentConfig.languageOverride)
+
+        // Reuse prewarmed floating toolbar when mode & language match; otherwise rebuild cleanly on demand.
+        if let existingToolbar = floatingToolbar {
+            let modeLayoutCompatible = (existingToolbar.toolbarMode == .scrollRegionSelection) == (mode == .scrollRegionSelection)
+            if modeLayoutCompatible && existingToolbar.toolbarLanguageOverride == controller.currentConfig.languageOverride {
+                existingToolbar.isHidden = true
+                existingToolbar.setSecondaryRowAbovePrimary(false)
+            } else {
+                existingToolbar.removeFromSuperview()
+                floatingToolbar = nil
+            }
+        }
+
+        syncBackdropAndEffectLayers()
+        chromeOverlayView.needsDisplay = true
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func releaseAllResources(preserveForPool: Bool = false) {
+        stopHoverDisplayLink()
+        sameWindowHoldTask?.cancel()
+        sameWindowHoldTask = nil
+        flashBadgeTask?.cancel()
+        flashBadgeTask = nil
+        intensityPreviewTask?.cancel()
+        intensityPreviewTask = nil
+        removeInlineTextField()
+
+        if preserveForPool {
+            floatingToolbar?.isHidden = true
+            floatingToolbar?.setSecondaryRowAbovePrimary(false)
+        } else {
+            floatingToolbar?.removeFromSuperview()
+            floatingToolbar = nil
+            chromeOverlayView.onDraw = nil
+        }
+
         backdropHostView.releaseResources()
         hoverChromeView.releaseResources()
+        dimensionBadgeView.reset()
         magnifierView.releaseResources()
-        chromeOverlayView.onDraw = nil
+
         displayImage = nil
+        directPixelView = nil
+        directPixelViewAttempted = false
+        singlePixelContext = nil
         cachedSelectionBaseCrop = nil
         cachedSelectionBaseCropRect = nil
         cachedSelectionEffectImage = nil
         historyOverrideImage = nil
         historyOverrideScale = nil
-        magnifierContext = nil
-        magnifierPatchImage = nil
+        lastSelectionChromeDirtyRect = .zero
+
+        selectionRect = nil
+        hoveredRect = nil
+        hoveredWindow = nil
+        selectedSingleWindow = nil
+        hoverIndex = HoverTargetIndex(displayBounds: .zero, windows: [])
+        currentHoverResolution = nil
+        hoverDepthOffset = 0
+        lastDeepestLayerRect = nil
+        hoverGlide.reset()
+
+        cursorLocalPoint = nil
         lastMagnifierPixel = nil
+        magnifierCenterColor = .black
+        magnifierPixelCoord = (0, 0)
+        flashBadgeText = nil
+        historyBannerText = nil
+        isRulerToggleActive = false
+        isOptionRulerActive = false
+        rulerProbePoint = nil
         activeRulerMeasurement = nil
+        shiftPressedAlone = false
+
+        document = AnnotationDocument()
+        activeTool = .select
         draftAnnotation = nil
+        dragMode = .none
+        preciseWheelAccumulator = 0
+        toolbarPlacement = .below
     }
 
     func refreshOverlayDisplay(chromeDirtyRect: NSRect? = nil, redrawChrome: Bool = true) {
@@ -3190,7 +3312,7 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         }
 
         magnifierView.update(
-            patchImage: magnifierPatchImage,
+            displayImage: displayImage,
             pixelCoord: magnifierPixelCoord,
             activeDragPixelSize: dragPxSize,
             centerColor: magnifierCenterColor,
@@ -5148,25 +5270,50 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         )
     }
 
-    // MARK: - 15x11 Snipaste-Style Magnifier & Fast Cross Pixel Ruler Sampling
+    // MARK: - Zero-Alloc GPU Magnifier Sampling & Direct-Pointer 5K Pixel Ruler
 
-    private func ensureMagnifierContext() -> CGContext? {
-        if let existing = magnifierContext {
+    private func ensureDirectPixelView() -> DirectPixelView? {
+        if let existing = directPixelView {
             return existing
         }
-        let cols = OverlayMagnifierView.patchCols
-        let rows = OverlayMagnifierView.patchRows
+        guard !directPixelViewAttempted, let img = displayImage else {
+            return nil
+        }
+        directPixelViewAttempted = true
+        let view = DirectPixelView(image: img)
+        directPixelView = view
+        return view
+    }
+
+    private func ensureSinglePixelContext() -> CGContext? {
+        if let existing = singlePixelContext {
+            return existing
+        }
         let ctx = CGContext(
             data: nil,
-            width: cols,
-            height: rows,
+            width: 1,
+            height: 1,
             bitsPerComponent: 8,
-            bytesPerRow: cols * 4,
+            bytesPerRow: 4,
             space: Self.sRGBSpace,
             bitmapInfo: Self.nativeBGRABitmapInfo
         )
-        magnifierContext = ctx
+        singlePixelContext = ctx
         return ctx
+    }
+
+    private func sampleSinglePixelSRGB(from image: CGImage, x: Int, y: Int) -> RGBA8Color? {
+        guard let cropped = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)),
+              let ctx = ensureSinglePixelContext(),
+              let dataPtr = ctx.data else {
+            return nil
+        }
+        ctx.setBlendMode(.copy)
+        ctx.interpolationQuality = .none
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let bytes = dataPtr.assumingMemoryBound(to: UInt8.self)
+        // Native BGRA little-endian byte order: [0:B, 1:G, 2:R, 3:A]
+        return RGBA8Color(r: bytes[2], g: bytes[1], b: bytes[0], a: bytes[3])
     }
 
     private func updateMagnifierSample(at localPt: Point2D) {
@@ -5177,54 +5324,21 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         let cy = max(0, min(img.height - 1, Int((localPt.y * scaleY).rounded(.down))))
 
         // Deduplicate sub-pixel cursor movements onto the same physical pixel.
-        if let last = lastMagnifierPixel, last.x == cx, last.y == cy, magnifierPatchImage != nil {
+        if let last = lastMagnifierPixel, last.x == cx, last.y == cy {
             return
         }
         lastMagnifierPixel = (cx, cy)
         magnifierPixelCoord = (cx, cy)
 
-        let cols = OverlayMagnifierView.patchCols
-        let rows = OverlayMagnifierView.patchRows
-        let halfCols = cols / 2
-        let halfRows = rows / 2
-        let srcStartX = cx - halfCols
-        let srcStartY = cy - halfRows
-
-        let cropX = max(0, srcStartX)
-        let cropY = max(0, srcStartY)
-        let cropMaxX = min(img.width, srcStartX + cols)
-        let cropMaxY = min(img.height, srcStartY + rows)
-        let cropW = cropMaxX - cropX
-        let cropH = cropMaxY - cropY
-        guard cropW > 0, cropH > 0,
-              let cropped = img.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)),
-              let ctx = ensureMagnifierContext() else {
-            return
+        // O(1) direct byte read on sRGB displays; 1×1 ColorSync sRGB conversion on wide-gamut (Display P3 / HDR)
+        // displays so HEX/RGB readouts remain 100% ColorSync-accurate without allocating a 15×11 CGImage patch.
+        if img.colorSpace?.name == CGColorSpace.sRGB,
+           let pxView = ensureDirectPixelView(),
+           pxView.isSRGBDirectSafe {
+            magnifierCenterColor = pxView.readRGBA(atX: cx, y: cy)
+        } else if let sampled = sampleSinglePixelSRGB(from: img, x: cx, y: cy) {
+            magnifierCenterColor = sampled
         }
-
-        ctx.setBlendMode(.copy)
-        ctx.setFillColor(Self.magnifierPadBGColor)
-        ctx.fill(CGRect(x: 0, y: 0, width: cols, height: rows))
-
-        let dstTopX = cropX - srcStartX
-        let dstTopY = cropY - srcStartY
-        let dstBottomY = rows - (dstTopY + cropH)
-        ctx.interpolationQuality = .none
-        ctx.draw(cropped, in: CGRect(x: dstTopX, y: dstBottomY, width: cropW, height: cropH))
-
-        // Native BGRA little-endian byte order: [0:B, 1:G, 2:R, 3:A]
-        if let dataPtr = ctx.data {
-            let bytes = dataPtr.assumingMemoryBound(to: UInt8.self)
-            let centerOffset = halfRows * ctx.bytesPerRow + halfCols * 4
-            magnifierCenterColor = RGBA8Color(
-                r: bytes[centerOffset + 2],
-                g: bytes[centerOffset + 1],
-                b: bytes[centerOffset],
-                a: bytes[centerOffset + 3]
-            )
-        }
-
-        magnifierPatchImage = ctx.makeImage()
     }
 
     private func measureRuler(at localPt: Point2D) -> PixelRulerMeasurement? {
@@ -5233,6 +5347,20 @@ private final class OverlayDisplayView: NSView, NSTextFieldDelegate {
         let scaleY = Double(img.height) / Double(bounds.height)
         let px = max(0, min(img.width - 1, Int((localPt.x * scaleX).rounded())))
         let py = max(0, min(img.height - 1, Int((localPt.y * scaleY).rounded())))
+
+        if let pxView = ensureDirectPixelView(), pxView.isValid4Channel8Bit {
+            return withExtendedLifetime(pxView.cfData) {
+                PixelRulerEngine.measureDirect4Channel(
+                    baseAddress: pxView.baseAddress,
+                    width: pxView.width,
+                    height: pxView.height,
+                    bytesPerRow: pxView.bytesPerRow,
+                    atX: px,
+                    y: py,
+                    scaleFactor: descriptor.scaleFactor
+                )
+            }
+        }
         return AnnotationCanvasRenderer.measureRulerCross(
             in: img,
             atX: px,
@@ -5447,6 +5575,9 @@ private final class OverlayFloatingToolbar: NSView {
 
     private let mode: OverlayMode
     private let languageOverride: String?
+
+    var toolbarMode: OverlayMode { mode }
+    var toolbarLanguageOverride: String? { languageOverride }
 
     private let glassView = NSVisualEffectView()
     private let frostTintView = NSView()

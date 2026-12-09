@@ -2327,4 +2327,354 @@ final class CoreModulesTests: XCTestCase {
         XCTAssertEqual(glide.currentRect, winA)
         XCTAssertFalse(glide.isAnimating)
     }
+
+    // MARK: - 15. Performance-Hardened Geometry: Direct-Pointer Ruler, Dense Polyline HitTest, Incremental Undo & Spatial-Hash Dedup
+
+    func testPixelRulerDirect4ChannelMatchesReferenceAcrossRGBA_BGRA_GradientsAndEdges() {
+        let w = 96
+        let h = 64
+        var rgbaBytes = [UInt8](repeating: 0, count: w * h * 4)
+
+        // Build a synthetic scene combining solid panels, soft anti-aliased gradients, crisp borders,
+        // varying alpha, and deterministic pseudo-random textured regions.
+        var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func nextByte() -> UInt8 {
+            rng = rng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt8((rng >> 56) & 0xFF)
+        }
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let color: RGBA8Color
+                if x >= 10 && x < 42 && y >= 8 && y < 30 {
+                    // Subtle smooth gradient box (steps of 2 per pixel)
+                    let r = UInt8(200 - (x - 10) * 2)
+                    let g = UInt8(210 - (y - 8) * 2)
+                    color = RGBA8Color(r: r, g: g, b: 220, a: 255)
+                } else if x >= 50 && x < 84 && y >= 12 && y < 48 {
+                    // Crisp solid block with subtle alpha ramp on right edge
+                    let a: UInt8 = (x >= 78) ? UInt8(255 - (x - 77) * 10) : 255
+                    color = RGBA8Color(r: 36, g: 140, b: 248, a: a)
+                } else if x >= 6 && x < 44 && y >= 38 && y < 58 {
+                    // Deterministic textured noise region
+                    color = RGBA8Color(
+                        r: 100 &+ (nextByte() % 40),
+                        g: 100 &+ (nextByte() % 40),
+                        b: 100 &+ (nextByte() % 40),
+                        a: 255
+                    )
+                } else {
+                    color = RGBA8Color(r: 24, g: 28, b: 36, a: 255)
+                }
+                setPixel(in: &rgbaBytes, width: w, x: x, y: y, color: color)
+            }
+        }
+
+        let referenceBuffer = PixelBuffer(width: w, height: h, format: .rgba8, bytes: rgbaBytes)
+
+        // Also build a padded BGRA buffer (`bytesPerRow > w * 4`) to verify permutation-invariance & row stride handling.
+        let paddedRowBytes = w * 4 + 24
+        var paddedBGRA = [UInt8](repeating: 0xAB, count: h * paddedRowBytes)
+        for y in 0..<h {
+            for x in 0..<w {
+                let src = (y * w + x) * 4
+                let dst = y * paddedRowBytes + x * 4
+                paddedBGRA[dst] = rgbaBytes[src + 2]     // B
+                paddedBGRA[dst + 1] = rgbaBytes[src + 1] // G
+                paddedBGRA[dst + 2] = rgbaBytes[src]     // R
+                paddedBGRA[dst + 3] = rgbaBytes[src + 3] // A
+            }
+        }
+
+        let probePoints: [(Int, Int)] = [
+            (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
+            (10, 8), (24, 18), (41, 29),
+            (50, 12), (65, 30), (77, 30), (80, 30),
+            (20, 48), (35, 52), (48, 32), (90, 60)
+        ]
+        let thresholds: [Double] = [0.0, 7.5, 18.0, 18.5, 42.25, 600.0]
+
+        rgbaBytes.withUnsafeBufferPointer { rgbaBuf in
+            paddedBGRA.withUnsafeBufferPointer { bgraBuf in
+                guard let rgbaPtr = rgbaBuf.baseAddress, let bgraPtr = bgraBuf.baseAddress else {
+                    XCTFail("Missing buffer base address")
+                    return
+                }
+                for threshold in thresholds {
+                    for (px, py) in probePoints {
+                        let expected = PixelRulerEngine.measure(
+                            in: referenceBuffer,
+                            atX: px,
+                            y: py,
+                            scaleFactor: 2.0,
+                            colorThreshold: threshold
+                        )
+                        let gotRGBA = PixelRulerEngine.measureDirect4Channel(
+                            baseAddress: rgbaPtr,
+                            width: w,
+                            height: h,
+                            bytesPerRow: w * 4,
+                            atX: px,
+                            y: py,
+                            scaleFactor: 2.0,
+                            colorThreshold: threshold
+                        )
+                        let gotBGRA = PixelRulerEngine.measureDirect4Channel(
+                            baseAddress: bgraPtr,
+                            width: w,
+                            height: h,
+                            bytesPerRow: paddedRowBytes,
+                            atX: px,
+                            y: py,
+                            scaleFactor: 2.0,
+                            colorThreshold: threshold
+                        )
+                        XCTAssertEqual(gotRGBA, expected, "RGBA mismatch at (\(px),\(py)) threshold=\(threshold)")
+                        XCTAssertEqual(gotBGRA, expected, "BGRA mismatch at (\(px),\(py)) threshold=\(threshold)")
+                    }
+                }
+
+                // Invalid dimensions, stride, and out-of-bounds probes must cleanly return nil.
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: 0, height: h, bytesPerRow: 0, atX: 0, y: 0))
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: w, height: 0, bytesPerRow: w * 4, atX: 0, y: 0))
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: w, height: h, bytesPerRow: w * 4 - 1, atX: 0, y: 0))
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: w, height: h, bytesPerRow: w * 4, atX: -1, y: 0))
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: w, height: h, bytesPerRow: w * 4, atX: w, y: 0))
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: w, height: h, bytesPerRow: w * 4, atX: 0, y: -1))
+                XCTAssertNil(PixelRulerEngine.measureDirect4Channel(baseAddress: rgbaPtr, width: w, height: h, bytesPerRow: w * 4, atX: 0, y: h))
+            }
+        }
+    }
+
+    func testAnnotationDocumentDense500PointPolylineHitTestAABBAndTransforms() {
+        let doc = AnnotationDocument()
+
+        // Dense 500-point freehand sine wave spanning x=[100..600], y=[150..250]
+        var freehandPts: [Point2D] = []
+        freehandPts.reserveCapacity(500)
+        for i in 0..<500 {
+            let t = Double(i) / 499.0
+            let x = 100.0 + t * 500.0
+            let y = 200.0 + sin(t * Double.pi * 6.0) * 50.0
+            freehandPts.append(Point2D(x: x, y: y))
+        }
+        let freehand = AnnotationElement(kind: .freehand, points: freehandPts, strokeWidth: 4.0)
+
+        // Dense 500-point highlighter diagonal spanning x=[700..1100], y=[400..600]
+        var highlighterPts: [Point2D] = []
+        highlighterPts.reserveCapacity(500)
+        for i in 0..<500 {
+            let t = Double(i) / 499.0
+            highlighterPts.append(Point2D(x: 700.0 + t * 400.0, y: 400.0 + t * 200.0))
+        }
+        let highlighter = AnnotationElement(kind: .highlighter, points: highlighterPts, strokeWidth: 12.0)
+
+        doc.add(freehand)
+        doc.add(highlighter)
+
+        // Outside AABB fast reject
+        XCTAssertNil(doc.hitTest(point: Point2D(x: 10, y: 10), tolerance: 8.0))
+        XCTAssertNil(doc.hitTest(point: Point2D(x: 650, y: 200), tolerance: 8.0))
+        XCTAssertNil(doc.hitTest(point: Point2D(x: 900, y: 200), tolerance: 8.0))
+
+        // Inside AABB of highlighter, far from the diagonal segment -> must miss
+        XCTAssertNil(doc.hitTest(point: Point2D(x: 720, y: 580), tolerance: 8.0))
+        XCTAssertNil(doc.hitTest(point: Point2D(x: 1080, y: 420), tolerance: 8.0))
+
+        // Hits on start, middle, and end segments of both dense polylines
+        XCTAssertEqual(doc.hitTest(point: freehandPts[0].offset(dx: 0, dy: 5), tolerance: 8.0), freehand.id)
+        XCTAssertEqual(doc.hitTest(point: freehandPts[250].offset(dx: 0, dy: -6), tolerance: 8.0), freehand.id)
+        XCTAssertEqual(doc.hitTest(point: freehandPts[499].offset(dx: 4, dy: 0), tolerance: 8.0), freehand.id)
+
+        XCTAssertEqual(doc.hitTest(point: highlighterPts[250].offset(dx: 0, dy: 10), tolerance: 8.0), highlighter.id)
+
+        // Move updates cached AABB so old location misses and new location hits
+        XCTAssertTrue(doc.move(id: freehand.id, dx: 0, dy: 300))
+        XCTAssertNil(doc.hitTest(point: freehandPts[250], tolerance: 8.0))
+        XCTAssertEqual(doc.hitTest(point: freehandPts[250].offset(dx: 0, dy: 300), tolerance: 8.0), freehand.id)
+
+        // Undo restores cached AABB to original position
+        XCTAssertTrue(doc.undo())
+        XCTAssertEqual(doc.hitTest(point: freehandPts[250], tolerance: 8.0), freehand.id)
+        XCTAssertNil(doc.hitTest(point: freehandPts[250].offset(dx: 0, dy: 300), tolerance: 8.0))
+
+        // Resize updates cached AABB and still hits scaled endpoint
+        XCTAssertTrue(doc.resize(id: highlighter.id, handle: .bottomRight, to: Point2D(x: 1300, y: 700)))
+        XCTAssertEqual(doc.hitTest(point: Point2D(x: 1295, y: 698), tolerance: 8.0), highlighter.id)
+        XCTAssertTrue(doc.undo())
+        XCTAssertNil(doc.hitTest(point: Point2D(x: 1295, y: 698), tolerance: 8.0))
+    }
+
+    func testAnnotationDocumentIncrementalDeltaUndoRedoExhaustiveMutations() {
+        struct CapturedState: Equatable {
+            let elements: [AnnotationElement]
+            let selectedID: UUID?
+            let nextStepNumber: Int
+        }
+
+        let doc = AnnotationDocument(maxUndoDepth: 20)
+        var history: [CapturedState] = [
+            CapturedState(elements: doc.elements, selectedID: doc.selectedID, nextStepNumber: doc.nextStepNumber)
+        ]
+        func record() {
+            history.append(
+                CapturedState(elements: doc.elements, selectedID: doc.selectedID, nextStepNumber: doc.nextStepNumber)
+            )
+        }
+
+        let rectEl = AnnotationElement(kind: .rectangle, rect: Rect2D(x: 10, y: 20, width: 100, height: 60), text: "A")
+        let lineEl = AnnotationElement(kind: .arrow, startPoint: Point2D(x: 5, y: 5), endPoint: Point2D(x: 80, y: 40))
+        let textEl = AnnotationElement(kind: .text, rect: Rect2D(x: 30, y: 40, width: 90, height: 24), text: "Hello")
+        let mosaicEl = AnnotationElement(kind: .mosaic, rect: Rect2D(x: 200, y: 100, width: 50, height: 50), intensity: 0.5)
+
+        // 1. Add 4 elements + stepCounter
+        doc.add(rectEl); record()
+        doc.add(lineEl); record()
+        doc.add(textEl); record()
+        doc.add(mosaicEl); record()
+        let step1 = doc.nextStepCounterElement(at: Point2D(x: 50, y: 50), color: .crimson, fontSize: 16)
+        doc.add(step1); record()
+        XCTAssertEqual(doc.nextStepNumber, 2)
+
+        // 2. Move, resize, and update
+        XCTAssertTrue(doc.move(id: rectEl.id, dx: 15, dy: -5)); record()
+        XCTAssertTrue(doc.resize(id: lineEl.id, handle: .end, to: Point2D(x: 140, y: 90))); record()
+        var toggledRect = doc.element(id: rectEl.id)!
+        toggledRect.filled = true
+        XCTAssertTrue(doc.update(toggledRect)); record()
+
+        // 3. Property setters
+        XCTAssertTrue(doc.setColor(id: rectEl.id, color: .velaTeal)); record()
+        XCTAssertTrue(doc.setStrokeWidth(id: lineEl.id, width: 7.5)); record()
+        XCTAssertTrue(doc.setFontSize(id: textEl.id, size: 22.0)); record()
+        XCTAssertTrue(doc.setText(id: textEl.id, text: "VelaShot")); record()
+        XCTAssertTrue(doc.setIntensity(id: mosaicEl.id, intensity: 0.85)); record()
+
+        // 4. Reorder (bringToFront)
+        XCTAssertTrue(doc.bringToFront(id: rectEl.id)); record()
+        XCTAssertEqual(doc.elements.last?.id, rectEl.id)
+
+        // 5. Remove middle element
+        doc.selectedID = textEl.id
+        XCTAssertTrue(doc.remove(id: textEl.id)); record()
+        XCTAssertNil(doc.selectedID)
+
+        // 6. Clear all
+        doc.clear(); record()
+        XCTAssertTrue(doc.elements.isEmpty)
+        XCTAssertEqual(doc.nextStepNumber, 1)
+
+        // Verify undo step-by-step back to initial empty state
+        let totalSteps = history.count - 1
+        XCTAssertEqual(doc.undoCount, totalSteps)
+        for stepIndex in stride(from: totalSteps - 1, through: 0, by: -1) {
+            XCTAssertTrue(doc.undo(), "Undo failed at step \(stepIndex)")
+            let expected = history[stepIndex]
+            XCTAssertEqual(doc.elements, expected.elements, "Elements mismatch after undo to step \(stepIndex)")
+            XCTAssertEqual(doc.nextStepNumber, expected.nextStepNumber, "Step number mismatch after undo to step \(stepIndex)")
+            // Before remove(textEl.id), we manually changed selectedID externally to textEl.id
+            if stepIndex == totalSteps - 2 {
+                XCTAssertEqual(doc.selectedID, textEl.id)
+            } else {
+                XCTAssertEqual(doc.selectedID, expected.selectedID, "selectedID mismatch after undo to step \(stepIndex)")
+            }
+        }
+        XCTAssertFalse(doc.undo())
+        XCTAssertEqual(doc.redoCount, totalSteps)
+
+        // Verify redo step-by-step all the way back to final cleared state
+        for stepIndex in 1...totalSteps {
+            XCTAssertTrue(doc.redo(), "Redo failed at step \(stepIndex)")
+            let expected = history[stepIndex]
+            XCTAssertEqual(doc.elements, expected.elements, "Elements mismatch after redo to step \(stepIndex)")
+            XCTAssertEqual(doc.nextStepNumber, expected.nextStepNumber, "Step number mismatch after redo to step \(stepIndex)")
+            if stepIndex == totalSteps - 2 {
+                XCTAssertEqual(doc.selectedID, textEl.id)
+            } else {
+                XCTAssertEqual(doc.selectedID, expected.selectedID, "selectedID mismatch after redo to step \(stepIndex)")
+            }
+        }
+        XCTAssertFalse(doc.redo())
+
+        // Verify maxUndoDepth capping + branch reset with delta eviction
+        let capped = AnnotationDocument(maxUndoDepth: 5)
+        for i in 0..<12 {
+            let el = AnnotationElement(kind: .rectangle, rect: Rect2D(x: Double(i * 10), y: 0, width: 10, height: 10))
+            capped.add(el)
+        }
+        XCTAssertEqual(capped.undoCount, 5)
+        XCTAssertTrue(capped.undo())
+        XCTAssertTrue(capped.undo())
+        XCTAssertEqual(capped.elements.count, 10)
+        XCTAssertEqual(capped.redoCount, 2)
+        // New edit resets redo branch
+        XCTAssertTrue(capped.setColor(id: capped.elements[0].id, color: .amber))
+        XCTAssertEqual(capped.redoCount, 0)
+        XCTAssertEqual(capped.undoCount, 4)
+    }
+
+    func testHoverTargetIndexSpatialHashDeduplicationAt512CapAndBucketBoundaries() {
+        let displayBounds = Rect2D(x: 0, y: 0, width: 2560, height: 1440)
+        let win = HoverWindowEntry(
+            windowID: 42,
+            ownerPID: 1234,
+            ownerName: "Xcode",
+            localRect: Rect2D(x: 0, y: 0, width: 2400, height: 1300),
+            windowLayer: 0,
+            zOrder: 0,
+            isUnclippedInDisplay: true
+        )
+        var index = HoverTargetIndex(displayBounds: displayBounds, windows: [win])
+
+        // 1. Cross-bucket boundary near-duplicates (bucket boundary is at multiples of 8.0pt!):
+        //    Rect A starts at x=7.2 (bucket 0), Rect B starts at x=8.8 (bucket 1) -> delta 1.6 <= 2.0 -> MUST deduplicate!
+        //    Rect C starts at x=9.5 (bucket 1) -> delta 2.3 > 2.0 from A -> MUST be kept!
+        let rectA = Rect2D(x: 7.2, y: 15.2, width: 100.0, height: 40.0)
+        let rectB = Rect2D(x: 8.8, y: 16.8, width: 99.0, height: 39.0)  // maxX: 107.8 vs 107.2 (0.6), maxY: 55.8 vs 55.2 (0.6) -> near-dup!
+        let rectC = Rect2D(x: 9.5, y: 15.2, width: 100.0, height: 40.0) // minX delta 2.3 > 2.0 -> distinct!
+        let boundaryInserted = index.insertElements([rectA, rectB, rectC], forWindowID: 42)
+        XCTAssertEqual(boundaryInserted, 2)
+        XCTAssertEqual(index.cachedElementCount(forWindowID: 42), 2)
+
+        // 2. Insert 600 distinct rects across a grid + concentric rects sharing (0, 0) + exact near-duplicates.
+        var batch: [Rect2D] = []
+        batch.reserveCapacity(900)
+        for row in 0..<24 {
+            for col in 0..<25 {
+                let r = Rect2D(
+                    x: 20.0 + Double(col * 80),
+                    y: 40.0 + Double(row * 50),
+                    width: 60.0 + Double((row + col) % 10),
+                    height: 36.0 + Double(row % 7)
+                )
+                batch.append(r)
+                // Append a near-duplicate within 2.0pt on every third element
+                if (row * 25 + col) % 3 == 0 {
+                    batch.append(Rect2D(x: r.x + 1.5, y: r.y - 1.5, width: r.width - 1.0, height: r.height + 1.0))
+                }
+            }
+        }
+        // Add concentric rects all anchored at (0, 0) with growing sizes
+        for k in 1...40 {
+            batch.append(Rect2D(x: 0, y: 0, width: Double(k * 20), height: Double(k * 12)))
+        }
+
+        _ = index.insertElements(batch, forWindowID: 42)
+        XCTAssertEqual(index.cachedElementCount(forWindowID: 42), HoverTargetIndex.maxElementsPerWindow)
+
+        // 3. Inserting a brand-new tiny element (12x12 = 144 area) at the 512 cap evicts a larger element and succeeds!
+        let tinyButton = Rect2D(x: 2200, y: 1200, width: 12, height: 12)
+        let tinyInserted = index.insertElements([tinyButton], forWindowID: 42)
+        XCTAssertEqual(tinyInserted, 1)
+        XCTAssertEqual(index.cachedElementCount(forWindowID: 42), HoverTargetIndex.maxElementsPerWindow)
+
+        // Near-duplicate of tinyButton MUST now be rejected by the spatial hash even after cap replacement!
+        let tinyDup = Rect2D(x: 2201.5, y: 1201.5, width: 11.0, height: 11.0)
+        XCTAssertEqual(index.insertElements([tinyDup], forWindowID: 42), 0)
+
+        // Resolve at tinyButton center hits tinyButton first (verifying ascending area sort order)
+        let resolved = index.resolve(at: Point2D(x: 2206, y: 1206), includeSubElements: true, depthOffset: 0)
+        XCTAssertEqual(resolved.activeKind, .uiElement)
+        XCTAssertEqual(resolved.activeRect, tinyButton)
+    }
 }
