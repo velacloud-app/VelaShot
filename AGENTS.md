@@ -1,5 +1,7 @@
 # VelaShot 开发与协作规范 (AGENTS.md)
 
+**VelaTerm 官网**：跨产品引用使用 `https://term.velacloud.app/`。公司主页和下载镜像不变；独立站更新见同级 `site/README.md` 的「VelaTerm 独立站」，不要随本项目发布。
+
 ## 1. 项目概览与品牌定位
 
 - **品牌与产品家族命名体系**：归属于 **VelaCloud**（`VelaCloud Infrastructure LLC`，官网 `https://velacloud.app/`）产品矩阵，遵循 **「工作室 → 旗舰 `Vela` + `Vela + 场景词` 衍生工具」** 命名规范。
